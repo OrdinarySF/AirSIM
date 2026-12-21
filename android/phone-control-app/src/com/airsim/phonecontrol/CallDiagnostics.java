@@ -58,7 +58,7 @@ final class CallDiagnostics {
         worker.execute(() -> { restore(app); new android.os.Handler(android.os.Looper.getMainLooper()).post(completed); });
     }
     private static void restore(Context app) {
-        if(restored)return;restored=true;
+        if(HostPreferences.PRIVATE || restored)return;restored=true;
         try {
             var file=new java.io.File(app.getFilesDir(),"call-flow-history.bin");
             if(file.exists()&&file.length()<=128*1024)flow.restore(new android.util.AtomicFile(file).readFully());
@@ -67,6 +67,7 @@ final class CallDiagnostics {
     static List<CallDiagnosticFlow.Snapshot> snapshots(){return flow.snapshots(SystemClock.elapsedRealtime());}
     static String export(Context context) {
         if(!snapshots().isEmpty())return flow.export(SystemClock.elapsedRealtime());
+        if (HostPreferences.PRIVATE) return "暂无通话流程";
         try {
             var file=new java.io.File(context.getFilesDir(),FILE);
             if(file.length()<=128*1024)return "上次保存的流程（非实时）\n"
@@ -88,6 +89,7 @@ final class CallDiagnostics {
         }
     }
     private static void save(Context app, boolean includeHistory) {
+        if (HostPreferences.PRIVATE) return;
         long now = SystemClock.elapsedRealtime();
         try {
             write(app, FILE, flow.export(now).getBytes(StandardCharsets.UTF_8));

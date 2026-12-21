@@ -27,10 +27,15 @@ public final class VoWLANControlGateway implements Closeable {
     private static final int MAX_HEADERS = 8_192;
     private static final int MAX_BODY = 32_768;
     private final Context context;
+    private final LanSession.Challenges challenges = new LanSession.Challenges();
+    record Activity(String client, long elapsed) {}
+    private static volatile Activity lastActivity;
+    static Activity lastActivity() { return lastActivity; }
     private static final VoWLANReplayCache replayCache = new VoWLANReplayCache(30);
     private final ExecutorService acceptor = Executors.newSingleThreadExecutor();
     private final ExecutorService clients = Executors.newCachedThreadPool();
     private volatile ServerSocket server;
+    private final Set<Socket> connections = ConcurrentHashMap.newKeySet();
     private final Set<Socket> callSetup = ConcurrentHashMap.newKeySet();
     private final Set<String> controlledCalls = ConcurrentHashMap.newKeySet();
 
@@ -50,40 +55,52 @@ public final class VoWLANControlGateway implements Closeable {
     public int localPort() { return server == null || server.isClosed() ? -1 : server.getLocalPort(); }
 
     private void acceptLoop(ServerSocket active) {
-        VoWLANAcceptLoop.run(active, peer -> clients.execute(() -> handle(peer)),
+        VoWLANAcceptLoop.run(active, peer -> {
+            synchronized (this) {
+                if (active != server || connections.size() >= 48) {
+                    try { peer.close(); } catch (IOException ignored) {}
+                    return;
+                }
+                connections.add(peer);
+                clients.execute(() -> handle(peer));
+            }
+        },
                 error -> BridgeLog.error("vowlan_control_accept_failed", error));
     }
 
     private void handle(Socket peer) {
         try { handlePeer(peer); }
-        finally { callSetup.remove(peer); }
+        finally { callSetup.remove(peer); connections.remove(peer); }
     }
 
     private void handlePeer(Socket peer) {
+        Exchange exchange = new Exchange(peer);
         String[] pathForLog = {"unknown"};
         VoWLANPeerLifecycle.run(peer, () -> {
-            peer.setSoTimeout(75_000);
+            peer.setSoTimeout(HostProfile.PERSONAL ? 8_000 : 75_000);
             if (!VoWLANNetworkPolicy.permitsPeer(peer.getInetAddress().getHostAddress(),
                     peer.getLocalAddress().getHostAddress())) {
-                respond(peer, 403, "{\"error\":\"private_peer_required\"}");
+                exchange.respond(403, "{\"error\":\"private_peer_required\"}");
                 return;
             }
-            Request request = readRequest(peer.getInputStream());
+            Request request = exchange.request();
+            if (request == null) return;
+            peer.setSoTimeout(75_000);
             pathForLog[0] = request.path;
             if (request.path.startsWith("/api/watch/")) {
-                WatchDirectGateway.Reply reply = WatchDirectGateway.handle(context, request.method, request.path, request.headers, request.body);
-                respond(peer, reply.status(), reply.body());
+                WatchDirectGateway.Reply reply = WatchDirectGateway.handle(context, request.method, request.path, request.headers, request.body, exchange.owner());
+                exchange.respond(reply.status(), reply.body());
                 return;
             }
             if (!VoWLANControlPolicy.allowed(request.method, request.path)) {
-                respond(peer, 404, "{\"error\":\"not_found\"}");
+                exchange.respond(404, "{\"error\":\"not_found\"}");
                 return;
             }
             long timestamp = Long.parseLong(request.headers.getOrDefault("x-airsim-vowlan-timestamp", "0"));
             String nonce = request.headers.getOrDefault("x-airsim-vowlan-nonce", "");
             String signature = request.headers.getOrDefault("x-airsim-vowlan-signature", "");
             if (!"1".equals(request.headers.get("x-airsim-vowlan-version"))) {
-                respond(peer, 401, "{\"error\":\"authentication_failed\"}");
+                exchange.respond(401, "{\"error\":\"authentication_failed\"}");
                 return;
             }
             String canonical = VoWLANAuth.canonicalRequest(
@@ -91,22 +108,24 @@ public final class VoWLANControlGateway implements Closeable {
             long now = System.currentTimeMillis() / 1000L;
             VoWLANPairingStore.Record matched = VoWLANPairingStore.match(
                     context, signature, canonical, timestamp, now);
-            if (matched == null || !replayCache.accept(nonce, now)) {
-                respond(peer, 401, "{\"error\":\"authentication_failed\"}");
+            if (matched == null || !exchange.allows(matched.id()) || !replayCache.accept(nonce, now)) {
+                exchange.respond(401, "{\"error\":\"authentication_failed\"}");
                 return;
             }
+            if (HostProfile.PERSONAL)
+                lastActivity = new Activity(matched.id(), android.os.SystemClock.elapsedRealtime());
             if (request.path.equals("/api/calls/early-media") || request.path.startsWith("/api/calls/early-media?")) {
-                if (!AndroidEarlyMedia.supported(context)) { BridgeLog.info("vowlan_early_media_probe result=unsupported"); respond(peer, 404, "{}"); return; }
+                if (!AndroidEarlyMedia.supported(context)) { BridgeLog.info("vowlan_early_media_probe result=unsupported"); exchange.respond(404, "{}"); return; }
                 String query = new java.net.URI(request.path).getRawQuery();
-                if (query == null || !query.startsWith("call_id=") || query.contains("&")) { respond(peer, 400, "{}"); return; }
+                if (query == null || !query.startsWith("call_id=") || query.contains("&")) { exchange.respond(400, "{}"); return; }
                 String id = java.net.URLDecoder.decode(query.substring(8), "UTF-8");
                 var grant = AndroidEarlyMedia.LEASES.grant(matched.id(), id, now);
-                if (grant == null) { BridgeLog.info("vowlan_early_media_probe result=revoked"); respond(peer, 410, "{}"); return; }
+                if (grant == null) { BridgeLog.info("vowlan_early_media_probe result=revoked"); exchange.respond(410, "{}"); return; }
                 String androidID = AndroidEarlyMedia.LEASES.authorize(matched.id(), grant.binding(), now);
                 if (CallRepository.state(androidID) != android.telecom.Call.STATE_DIALING
-                        || !ShizukuBridgeManager.get(context).bridgeRunning()) { BridgeLog.info("vowlan_early_media_probe result=pending"); respond(peer, 202, "{}"); return; }
+                        || !ShizukuBridgeManager.get(context).bridgeRunning()) { BridgeLog.info("vowlan_early_media_probe result=pending"); exchange.respond(202, "{}"); return; }
                 byte[] secret = matched.secretCopy();
-                try { respond(peer, 200, AndroidEarlyMedia.response(grant, nonce, secret)); BridgeLog.info("vowlan_early_media_probe result=ready"); }
+                try { exchange.respond(200, AndroidEarlyMedia.response(grant, nonce, secret)); BridgeLog.info("vowlan_early_media_probe result=ready"); }
                 finally { Arrays.fill(secret, (byte) 0); }
                 return;
             }
@@ -121,14 +140,14 @@ public final class VoWLANControlGateway implements Closeable {
                         status = runtime.apply(PureLocalModeWire.command(new org.json.JSONObject(
                                 new String(request.body, StandardCharsets.UTF_8))), "wlan:" + matched.id());
                     }
-                    respond(peer, 200, PureLocalModeWire.signedStatus(status, nonce, statusSecret).toString());
+                    exchange.respond(200, PureLocalModeWire.signedStatus(status, nonce, statusSecret).toString());
                 } catch (PureLocalModePolicy.Rejected rejected) {
                     String code = rejected.getMessage();
                     int status = "unauthenticated".equals(code) ? 401
                             : "storage_corrupt".equals(code) ? 503 : 409;
-                    respond(peer, status, new org.json.JSONObject().put("error", code).toString());
+                    exchange.respond(status, new org.json.JSONObject().put("error", code).toString());
                 } catch (IOException unavailable) {
-                    respond(peer, 503, "{\"error\":\"agent_pending\"}");
+                    exchange.respond(503, "{\"error\":\"agent_pending\"}");
                 } finally {
                     Arrays.fill(statusSecret, (byte) 0);
                 }
@@ -185,7 +204,7 @@ public final class VoWLANControlGateway implements Closeable {
                 String operationID = "/api/calls/dial".equals(request.path)
                         ? new org.json.JSONObject(new String(request.body, StandardCharsets.UTF_8)).optString("operation_id") : "";
                 if (!operationID.isEmpty() && !canonicalCallIDsSupported()) {
-                    respond(peer, 409, "{\"error\":\"canonical_call_ids_upgrade_required\"}");
+                    exchange.respond(409, "{\"error\":\"canonical_call_ids_upgrade_required\"}");
                     return;
                 }
                 String body = request.body.length == 0 ? null : new String(request.body, StandardCharsets.UTF_8);
@@ -254,15 +273,16 @@ public final class VoWLANControlGateway implements Closeable {
                     }
                 }
             }
-            respond(peer, responseStatus, output);
+            exchange.respond(responseStatus, output);
             BridgeLog.info("vowlan_control_forwarded method=" + request.method + " path=" + safePath(request.path));
         }, error -> {
+            if (HostProfile.PERSONAL && exchange.session == null) return;
             if (error instanceof IllegalArgumentException) {
-                respond(peer, 400, "{\"error\":\"bad_request\"}");
+                exchange.respond(400, "{\"error\":\"bad_request\"}");
                 return;
             }
             BridgeLog.error("vowlan_control_failed path=" + safePath(pathForLog[0]), error);
-            respond(peer, 502, "{\"error\":\"agent_unavailable\"}");
+            exchange.respond(502, "{\"error\":\"agent_unavailable\"}");
         });
     }
 
@@ -274,7 +294,57 @@ public final class VoWLANControlGateway implements Closeable {
         } catch (Exception ignored) { return false; }
     }
 
-    private static Request readRequest(InputStream raw) throws IOException {
+    private final class Exchange {
+        final Socket peer;
+        LanSession session;
+        boolean sent;
+
+        Exchange(Socket peer) { this.peer = peer; }
+        String owner() { return session == null ? null : session.owner; }
+        boolean allows(String id) throws IOException {
+            if (!HostProfile.PERSONAL) return true;
+            session.requireCurrent();
+            return id.equals(owner());
+        }
+
+        Request request() throws Exception {
+            if (!HostProfile.PERSONAL) return readRequest(peer.getInputStream(), MAX_BODY);
+            Request outer = readRequest(peer.getInputStream(), MAX_HEADERS + MAX_BODY + 48);
+            if (!"POST".equals(outer.method) || !"/lan/v1".equals(outer.path)) throw new IOException();
+            byte[] data = outer.body;
+            if (data.length == LanSession.HELLO) {
+                LanSession fresh = LanGateway.authenticate(context, data, false);
+                challenges.add(fresh);
+                writeResponse(peer, 200, fresh.reply);
+                return null;
+            }
+            if (data.length <= 48) throw new IOException();
+            LanSession active = challenges.take(Arrays.copyOf(data, 32));
+            byte[] plain = active.records.open(Arrays.copyOfRange(data, 32, data.length));
+            session = active;
+            Request inner = readRequest(new java.io.ByteArrayInputStream(plain), MAX_BODY);
+            if (inner.path.startsWith("/api/watch/") != LanSession.WATCH.equals(active.purpose))
+                throw new IOException("wrong LAN purpose");
+            active.requireCurrent();
+            return inner;
+        }
+
+        void respond(int status, String json) throws IOException {
+            if (sent) return;
+            sent = true;
+            byte[] body = json.getBytes(StandardCharsets.UTF_8);
+            if (!HostProfile.PERSONAL) {
+                writeResponse(peer, status, body);
+                return;
+            }
+            if (session == null) return;
+            session.requireCurrent();
+            byte[] message = java.nio.ByteBuffer.allocate(4 + body.length).putInt(status).put(body).array();
+            writeResponse(peer, 200, session.records.seal(message));
+        }
+    }
+
+    private static Request readRequest(InputStream raw, int maximum) throws IOException {
         BufferedInputStream input = new BufferedInputStream(raw);
         ByteArrayOutputStream headerBytes = new ByteArrayOutputStream();
         int state = 0;
@@ -301,17 +371,17 @@ public final class VoWLANControlGateway implements Closeable {
         int length;
         try { length = Integer.parseInt(headers.getOrDefault("content-length", "0")); }
         catch (NumberFormatException error) { throw new IOException("invalid content length", error); }
-        if (length < 0 || length > MAX_BODY) throw new IOException("body too large");
+        if (length < 0 || length > maximum) throw new IOException("body too large");
         byte[] body = new byte[length];
         new DataInputStream(input).readFully(body);
         return new Request(first[0].toUpperCase(Locale.ROOT), first[1], headers, body);
     }
 
-    private static void respond(Socket peer, int status, String json) throws IOException {
+    private static void writeResponse(Socket peer, int status, byte[] body) throws IOException {
         if (peer.isClosed()) return;
-        byte[] body = json.getBytes(StandardCharsets.UTF_8);
         String reason = status == 200 ? "OK" : "Error";
-        byte[] headers = ("HTTP/1.1 " + status + " " + reason + "\r\nContent-Type: application/json\r\n" +
+        byte[] headers = ("HTTP/1.1 " + status + " " + reason + "\r\nContent-Type: " +
+                (HostProfile.PERSONAL ? "application/octet-stream" : "application/json") + "\r\nCache-Control: no-store\r\n" +
                 "Content-Length: " + body.length + "\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII);
         OutputStream output = peer.getOutputStream();
         output.write(headers);
@@ -329,6 +399,9 @@ public final class VoWLANControlGateway implements Closeable {
         ServerSocket active = server;
         server = null;
         if (active != null) active.close();
+        for (Socket peer : connections) {
+            try { peer.close(); } catch (IOException ignored) {}
+        }
         acceptor.shutdownNow();
         clients.shutdownNow();
     }

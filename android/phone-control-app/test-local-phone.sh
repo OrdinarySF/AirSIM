@@ -10,6 +10,6 @@ test "$(shasum -a 256 "$JSON" | awk '{print $1}')" = 3cf6cd6892e32e2b4c1c39e0f52
 "$TASK_JAVA_HOME/bin/javac" --release 17 -cp "$JSON" -d "$OUT" \
  "$ROOT/test/sms-notification/android/content/Context.java" "$ROOT/test/sms-notification/android/content/SharedPreferences.java" \
  "$ROOT/src/com/airsim/phonecontrol/SMSPayloadPolicy.java" "$ROOT/src/com/airsim/phonecontrol/LocalMessagingPolicy.java" "$ROOT/src/com/airsim/phonecontrol/LocalSMSReceiptState.java" \
- "$ROOT/src/com/airsim/phonecontrol/LocalPhonePresentation.java" "$ROOT/src/com/airsim/phonecontrol/LocalPhoneStore.java" \
+ "$ROOT/src/com/airsim/phonecontrol/LocalPhonePresentation.java" "$ROOT/src/com/airsim/phonecontrol/HostPreferences.java" "$ROOT/src/com/airsim/phonecontrol/LocalPhoneStore.java" \
  "$ROOT/test/com/airsim/phonecontrol/LocalPhoneTests.java"
 "$TASK_JAVA_HOME/bin/java" -cp "$OUT:$JSON" com.airsim.phonecontrol.LocalPhoneTests

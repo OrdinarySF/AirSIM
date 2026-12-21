@@ -233,7 +233,9 @@ async function enqueueDeviceCommand(request, env) {
   const value = await readJSON(request);
   const authenticated = await authenticate(value, env);
   if (authenticated.response) return authenticated.response;
-  const validation = validateDeviceCommand(value);
+  const sealed = value.type === "sms_out_v1";
+  const validation = sealed ? validateSealedSMS(value, env.PRIVATE_ORIGIN && routingV2(request))
+    : validateDeviceCommand(value);
   if (validation) return jsonResponse(400, { error: validation });
   let target = routingV2(request) ? parseAgentID(value.target_agent_id) : undefined;
   let dtmfCall = null;
@@ -259,13 +261,22 @@ async function enqueueDeviceCommand(request, env) {
     ...(target !== undefined ? {target_agent_id:target} : {}),
     issued_at: new Date().toISOString(),
     expires_at: new Date(Date.now() + (value.type === "send_sms" ? 5 : 2) * 60_000).toISOString(),
-    number: normalizePhoneNumber(value.number),
+    ...(sealed ? {box: value.box} : {number: normalizePhoneNumber(value.number)}),
     ...(value.type === "send_sms" ? { message: value.message.trim() } : {}),
     ...(["dial", "send_sms"].includes(value.type) && value.sim_account ? { sim_account: value.sim_account } : {}),
     ...(dtmfCall ? {call:dtmfCall,owner:"iphone"} : {}),
   };
   let call = null;
   if (value.type === "dial") {
+    // Opaque authorization. Only the paired Android can validate this intent.
+    if (value.voice_time !== undefined || value.voice_dial !== undefined) {
+      if (!Number.isSafeInteger(value.voice_time) || typeof value.voice_dial !== "string" ||
+          !/^[A-Za-z0-9_-]{43}$/.test(value.voice_dial)) {
+        return jsonResponse(400, { error: "invalid voice authorization" });
+      }
+      command.voice_time = value.voice_time;
+      command.voice_dial = value.voice_dial;
+    }
     const callUUID = crypto.randomUUID().toLowerCase();
     const callSecret = randomToken(32);
     const callID = `outgoing-${command.command_id}`;
@@ -471,6 +482,19 @@ function validateCallAction(value, call, callUUID, generation) {
   return { status: 0, error: "" };
 }
 
+function opaqueSMSBox(box, limit) {
+  return typeof box === "string" && box.length > 80 && box.length <= limit && /^[A-Za-z0-9_-]+$/.test(box);
+}
+
+function validateSealedSMS(value, enabled) {
+  const fields = ["device_id", "device_secret", "target_agent_id", "type", "command_id", "box"];
+  if (!enabled || Object.keys(value).some(k => !fields.includes(k)) ||
+      typeof value.command_id !== "string" || !UUID_PATTERN.test(value.command_id) ||
+      value.command_id !== value.command_id.toLowerCase() || !opaqueSMSBox(value.box, 24576))
+    return "invalid sealed SMS";
+  return "";
+}
+
 function validateDeviceCommand(value) {
   if (!UUID_PATTERN.test(value.command_id || "") || !COMMAND_TYPES.has(value.type)) {
     return "invalid device command";
@@ -509,7 +533,8 @@ function randomToken(byteCount) {
 }
 
 export class DeviceCommandSession {
-  constructor(state) {
+  constructor(state, env) {
+    this.prefix = env?.PRIVATE_DEVICE_ID ? "sealed-command:" : "command:";
     this.state = state;
     this.storage = state.storage;
     this.operations = Promise.resolve();
@@ -569,10 +594,13 @@ export class DeviceCommandSession {
       command.target_agent_id = resolveTarget(command.target_agent_id,
         this.state.getWebSockets("agent").filter(s => s.readyState === undefined || s.readyState === 1)
           .map(s => s.deserializeAttachment()?.agent_id ?? null));
-      const key = `command:${command.command_id}`;
+      const key = `${this.prefix}${command.command_id}`;
       const existing = await this.storage.get(key);
       if (existing) {
-        if (!sameCommandIntent(existing.command, command)) {
+        if (existing.command.type === "sealed" && existing.sealed_digest
+            ? existing.sealed_digest !== await sha256Hex(command.box) ||
+              !matchesTarget(existing.command.target_agent_id, command.target_agent_id)
+            : !sameCommandIntent(existing.command, command)) {
           return jsonResponse(409, { error: "command id belongs to another operation" });
         }
         return jsonResponse(202, {
@@ -623,8 +651,9 @@ export class DeviceCommandSession {
     }
     const result = url.pathname.match(/^\/result\/([0-9a-f-]+)$/i);
     if (result && request.method === "GET") {
-      const record = await this.storage.get(`command:${result[1].toLowerCase()}`);
-      if (!record) return jsonResponse(404, { error: "command not found" });
+      const record = await this.storage.get(`${this.prefix}${result[1].toLowerCase()}`);
+      if (!record || (record.command.type === "sealed" && Date.now() > record.expires_at_ms+600000))
+        return jsonResponse(404, { error: "command not found" });
       if (url.searchParams.has("target_agent_id") && !matchesTarget(record.command?.target_agent_id,
           parseAgentID(url.searchParams.get("target_agent_id")))) return jsonResponse(403, {error:"wrong_agent"});
       const requestedCallUUID = url.searchParams.get("call_uuid")?.toLowerCase() || "";
@@ -642,13 +671,14 @@ export class DeviceCommandSession {
     }
     if (url.pathname === "/pending" && request.method === "POST") {
       const commands = [];
-      const records = await this.storage.list({ prefix: "command:" });
+      const records = await this.storage.list({ prefix: this.prefix });
       const now = Date.now();
       for (const [key, record] of records) {
         if (commands.length >= 16) break;
         if (!matchesTarget(record.command?.target_agent_id, callerAgentID)) continue;
         if (!["pending", "delivered"].includes(record?.status)) continue;
         if (!Number.isFinite(record.expires_at_ms) || record.expires_at_ms <= now) {
+          await this.retirePayload(record);
           record.status = "expired";
           record.error = "云端命令已过期";
           record.completed_at_ms = now;
@@ -690,12 +720,25 @@ export class DeviceCommandSession {
     catch (error) { if (!(error instanceof RoutingError)) throw error; }
   }
 
+  async retirePayload(record) {
+    if (record.command.type !== "sealed" || !record.command.box) return;
+    record.sealed_digest = await sha256Hex(record.command.box);
+    delete record.command.box;
+  }
+
   async completeCommand(value, callerAgentID = null) {
-    const key = `command:${value.command_id.toLowerCase()}`;
+    const key = `${this.prefix}${value.command_id.toLowerCase()}`;
     const record = await this.storage.get(key);
     if (!record) return false;
     if (!matchesTarget(record.command?.target_agent_id, callerAgentID)) throw new RoutingError(403,"wrong_agent");
+    if (record.command?.type === "sms_out_v1") {
+      const receipt = value.status === "completed" && !value.error && opaqueSMSBox(value.result?.box, 512)
+        && value.result.box.length === 294 && Object.keys(value.result).length === 1;
+      const rejected = value.status === "failed" && !value.result && value.error === "sms_rejected";
+      if (!receipt && !rejected) throw new RoutingError(400, "invalid sealed result");
+    }
     if (["completed", "failed", "expired"].includes(record.status)) return true;
+    await this.retirePayload(record);
     record.status = value.status;
     record.completed_at_ms = Date.now();
     record.completed_at = new Date().toISOString();
@@ -714,7 +757,7 @@ export class DeviceCommandSession {
   async propagateLinkedCompletion(record) {
     const linkedID = record.command?.parent_command_id || record.rescue_command_id;
     if (!linkedID) return;
-    const linkedKey = `command:${linkedID}`;
+    const linkedKey = `${this.prefix}${linkedID}`;
     const linked = await this.storage.get(linkedKey);
     if (!linked || !["pending", "delivered"].includes(linked.status)) return;
     if (!matchesTarget(linked.command?.target_agent_id, record.command?.target_agent_id)) return;
@@ -736,12 +779,13 @@ export class DeviceCommandSession {
   }
 
   async flushPending(socket) {
-    const records = await this.storage.list({ prefix: "command:" });
+    const records = await this.storage.list({ prefix: this.prefix });
     const now = Date.now();
     for (const [key, record] of records) {
       if (!matchesTarget(record.command?.target_agent_id, socket.deserializeAttachment()?.agent_id)) continue;
       if (Number.isFinite(record?.expires_at_ms) && record.expires_at_ms <= now) {
         if (!["completed", "failed", "expired"].includes(record.status)) {
+          await this.retirePayload(record);
           record.status = "expired";
           record.error = "云端命令已过期";
           record.completed_at_ms = now;
@@ -767,12 +811,13 @@ export class DeviceCommandSession {
   alarm() { return this.serialize(() => this.handleAlarm()); }
 
   async handleAlarm() {
-    const records = await this.storage.list({ prefix: "command:" });
+    const records = await this.storage.list({ prefix: this.prefix });
     const now = Date.now();
     for (const [key, record] of records) {
       const agents = this.agentSockets(record.command?.target_agent_id);
       if (!["pending", "delivered"].includes(record?.status)) continue;
       if (!Number.isFinite(record.expires_at_ms) || record.expires_at_ms <= now) {
+        await this.retirePayload(record);
         record.status = "expired";
         record.error = "云端命令已过期";
         record.completed_at_ms = now;
@@ -822,7 +867,7 @@ export class DeviceCommandSession {
       expires_at_ms: parent.expires_at_ms,
     };
     parent.rescue_command_id = commandID;
-    await this.storage.put(`command:${parent.command.command_id}`, parent);
+    await this.storage.put(`${this.prefix}${parent.command.command_id}`, parent);
     for (const socket of agents) {
       try {
         socket.send(JSON.stringify(command));
@@ -833,7 +878,7 @@ export class DeviceCommandSession {
       record.status = "delivered";
       record.delivered_at = new Date(now).toISOString();
     }
-    await this.storage.put(`command:${commandID}`, record);
+    await this.storage.put(`${this.prefix}${commandID}`, record);
   }
 
   async scheduleAlarm(record) {
@@ -848,7 +893,7 @@ export class DeviceCommandSession {
 
   async scheduleNextPendingAlarm() {
     if (typeof this.storage.setAlarm !== "function") return;
-    const records = await this.storage.list({ prefix: "command:" });
+    const records = await this.storage.list({ prefix: this.prefix });
     const pending = [...records.values()].filter((record) =>
       ["pending", "delivered"].includes(record?.status));
     if (pending.length === 0) {
@@ -874,6 +919,7 @@ export class DeviceCommandSession {
 function sameCommandIntent(left, right) {
   if (left?.type !== right?.type) return false;
   if (!matchesTarget(left?.target_agent_id, right?.target_agent_id)) return false;
+  if (left?.type === "sms_out_v1" || left?.type === "sealed") return left.box === right.box;
   if (left?.type !== "call_control" && (left?.number !== right?.number || left?.message !== right?.message)) return false;
   if (left?.type === "dtmf") return stringValue(left.call?.call_uuid).toLowerCase() === stringValue(right.call?.call_uuid).toLowerCase()
     && (Number(left.call?.generation)||1) === (Number(right.call?.generation)||1);
@@ -897,7 +943,14 @@ async function connectCallMedia(request, env, callUUID) {
   if (role !== "agent" && !MEDIA_CLIENT_ROLES.has(role)) {
     return jsonResponse(400, { error: "invalid media role" });
   }
-  const token = url.searchParams.get("token") || "";
+  // Only the private adapter binds PRIVATE_ORIGIN. Never fall back to a URL
+  // credential there, even on a reconnect or when the two values agree.
+  const token = env.PRIVATE_ORIGIN
+    ? request.headers.get("authorization")?.match(/^Bearer +([a-z0-9_-]{24,256})$/i)?.[1]
+    : url.searchParams.get("token") || "";
+  if (env.PRIVATE_ORIGIN && (!token || url.search !== "?role=" + role)) {
+    return jsonResponse(401, { error: "call authentication failed" });
+  }
   const call = await readRelayRecord(env, `call:${callUUID}`);
   if (!call || !constantTimeEqual(call.secret_hash, await sha256Hex(token))) {
     return jsonResponse(401, { error: "call authentication failed" });
@@ -911,6 +964,7 @@ async function connectCallMedia(request, env, callUUID) {
   const id = env.MEDIA.idFromName(callUUID.toLowerCase());
   const stub = env.MEDIA.get(id);
   const headers = new Headers(request.headers);
+  if (env.PRIVATE_ORIGIN) headers.delete("authorization");
   headers.set("x-airsim-role", role);
   headers.set("x-airsim-call-id", call.call_id || "");
   headers.set("x-airsim-call-uuid", callUUID.toLowerCase());
@@ -937,30 +991,38 @@ export class CallMediaSession {
     let inheritedPendingControl = "";
     for (const existing of this.state.getWebSockets(role)) {
       const attachment = existing.deserializeAttachment() || {};
+      if (attachment.retired) continue;
       inheritsOwnership ||= attachment.owner === true;
-      if (typeof attachment.pendingControl === "string" && attachment.pendingControl) {
+      if (typeof attachment.pendingControl === "string" && attachment.pendingControl &&
+          callControlMetadata(attachment.pendingControl)?.action !== "voice_hello") {
         inheritedPendingControl = attachment.pendingControl;
       }
+      // close() is asynchronous. Fence queued messages and late close/error callbacks first.
+      existing.serializeAttachment({ ...attachment, retired: true, owner: false, pendingControl: "" });
       existing.close(4001, "replaced by a newer connection");
     }
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
+    const connectionID = crypto.randomUUID();
     server.serializeAttachment({
-      role,
+      role, connectionID,
       owner: inheritsOwnership,
+      // Route ownership survives reconnect. Permission to forward bytes does not.
+      waitingForAnswer: true,
       pendingControl: inheritedPendingControl,
       callID: request.headers.get("x-airsim-call-id") || "",
       callUUID: request.headers.get("x-airsim-call-uuid") || "",
       generation: Number(request.headers.get("x-airsim-generation")) || 1,
     });
     this.state.acceptWebSocket(server, [role]);
+    this.broadcastStatus("peer_connected", role, connectionID);
     if (role === "agent") this.flushPendingControls(server);
-    this.broadcastStatus("peer_connected", role);
     return new Response(null, { status: 101, webSocket: client });
   }
 
   webSocketMessage(socket, message) {
     const attachment = socket.deserializeAttachment() || {};
+    if (attachment.retired) return;
     const role = attachment.role;
     if (role !== "agent" && !MEDIA_CLIENT_ROLES.has(role)) {
       socket.close(1008, "missing media role");
@@ -974,11 +1036,13 @@ export class CallMediaSession {
       return;
     }
     if (role !== "agent" && !this.acceptClientMessage(socket, role, message)) return;
-    const outbound = role === "agent" ? message : bindMediaOwner(message, role);
+    const outbound = role === "agent" ? message : bindMediaOwner(message, role, attachment.connectionID);
     const control = role === "agent" ? null : callControlMetadata(outbound);
     if (control) this.logControl("received", role, control);
     const peers = this.mediaPeers(role);
     if (role !== "agent" && peers.length === 0 && this.isControlMessage(outbound)) {
+      // A proof for a departed Agent cannot answer a replacement's fresh challenge.
+      if (control?.action === "answer" && JSON.parse(outbound).voice_mac !== undefined) return;
       const current = socket.deserializeAttachment() || {};
       socket.serializeAttachment({ ...current, role, pendingControl: outbound });
       this.logControl("queued", role, control);
@@ -986,13 +1050,27 @@ export class CallMediaSession {
       return;
     }
     for (const peer of peers) {
-      try { peer.send(outbound); } catch {}
+      if (typeof message !== "string" &&
+          (attachment.waitingForAnswer || peer.deserializeAttachment()?.waitingForAnswer)) continue;
+      try {
+        peer.send(outbound);
+        if (control?.action === "answer") this.enableBinary(socket, peer);
+      } catch {}
     }
     if (role !== "agent" && peers.length > 0 && this.isControlMessage(outbound)) {
       const current = socket.deserializeAttachment() || {};
       socket.serializeAttachment({ ...current, role, pendingControl: "" });
       this.logControl("forwarded", role, control);
       try { socket.send(callControlReceipt("action_forwarded", control)); } catch {}
+    }
+  }
+
+  // A surviving peer can still be streaming the previous session during a one-sided
+  // reconnect. Only endpoints can authenticate the answer and the frames themselves.
+  enableBinary(client, agent) {
+    for (const peer of [client, agent]) {
+      const attachment = peer.deserializeAttachment();
+      if (attachment?.waitingForAnswer) peer.serializeAttachment({ ...attachment, waitingForAnswer: false });
     }
   }
 
@@ -1005,7 +1083,8 @@ export class CallMediaSession {
     if (typeof message !== "string") return owner === role;
     let action = "";
     try { action = JSON.parse(message)?.action || ""; } catch { return false; }
-    if (action === "answer") {
+    // Reserve the path for the encrypted handshake without answering a legacy phone.
+    if (action === "answer" || (action === "voice_hello" && role === "iphone")) {
       if (!owner) this.claimOwner(socket, role);
       return true;
     }
@@ -1030,7 +1109,7 @@ export class CallMediaSession {
 
   isControlMessage(message) {
     if (typeof message !== "string") return false;
-    try { return ["answer", "reject", "end"].includes(JSON.parse(message)?.action); }
+    try { return ["voice_hello", "answer", "reject", "end"].includes(JSON.parse(message)?.action); }
     catch { return false; }
   }
 
@@ -1043,6 +1122,7 @@ export class CallMediaSession {
           agentSocket.send(attachment.pendingControl);
           client.serializeAttachment({ ...attachment, pendingControl: "" });
           const control = callControlMetadata(attachment.pendingControl);
+          if (control?.action === "answer") this.enableBinary(client, agentSocket);
           this.logControl("forwarded_after_reconnect", attachment.role, control);
           client.send(callControlReceipt("action_forwarded", control));
         } catch {}
@@ -1061,16 +1141,20 @@ export class CallMediaSession {
   }
 
   mediaPeers(role) {
-    if (role !== "agent") return this.state.getWebSockets("agent");
+    // Some runtimes still enumerate closing sockets until the close handshake finishes.
+    const active = tag => this.state.getWebSockets(tag).filter(peer => !peer.deserializeAttachment()?.retired);
+    if (role !== "agent") return active("agent");
     const owner = this.ownerRole();
-    if (owner) return this.state.getWebSockets(owner);
-    return [...this.state.getWebSockets("watch"), ...this.state.getWebSockets("iphone")];
+    if (owner) return active(owner);
+    return [...active("watch"), ...active("iphone")];
   }
 
   webSocketClose(socket, code, reason) {
-    const role = socket.deserializeAttachment()?.role || "unknown";
+    const attachment = socket.deserializeAttachment() || {};
+    if (attachment.retired) return;
+    socket.serializeAttachment({ ...attachment, retired: true, owner: false, pendingControl: "" });
     try { socket.close(code, reason); } catch {}
-    this.broadcastStatus("peer_disconnected", role);
+    this.broadcastStatus("peer_disconnected", attachment.role, attachment.connectionID);
   }
 
   logControl(stage, role, control) {
@@ -1083,25 +1167,23 @@ export class CallMediaSession {
   }
 
   webSocketError(socket) {
-    const role = socket.deserializeAttachment()?.role || "unknown";
-    try { socket.close(1011, "media relay error"); } catch {}
-    this.broadcastStatus("peer_disconnected", role);
+    this.webSocketClose(socket, 1011, "media relay error");
   }
 
-  broadcastStatus(event, role) {
-    const message = JSON.stringify({ event, role });
+  broadcastStatus(event, role, connectionID) {
+    const message = JSON.stringify({ event, role, connection_id: connectionID });
     for (const peer of this.state.getWebSockets()) {
       try { peer.send(message); } catch {}
     }
   }
 }
 
-export function bindMediaOwner(message, role) {
+export function bindMediaOwner(message, role, connectionID) {
   if (typeof message !== "string" || !MEDIA_CLIENT_ROLES.has(role)) return message;
   try {
     const value = JSON.parse(message);
-    if (!["answer", "reject", "end"].includes(value?.action)) return message;
-    return JSON.stringify({ ...value, owner: role });
+    if (!["voice_hello", "answer", "reject", "end"].includes(value?.action)) return message;
+    return JSON.stringify({ ...value, owner: role, connection_id: connectionID });
   } catch {
     return message;
   }
@@ -1111,7 +1193,7 @@ export function callControlMetadata(message) {
   if (typeof message !== "string") return null;
   try {
     const value = JSON.parse(message);
-    if (!["answer", "reject", "end"].includes(value?.action)) return null;
+    if (!["voice_hello", "answer", "reject", "end"].includes(value?.action)) return null;
     return {
       action: stringValue(value.action),
       call_id: stringValue(value.call_id),
@@ -1566,6 +1648,8 @@ async function receiveAgentHeartbeat(request, env) {
     ...(Object.prototype.hasOwnProperty.call(heartbeat, "phone_number")
       ? { phone_number: stringValue(heartbeat.phone_number).trim() }
       : {}),
+    ...(env.PRIVATE_ORIGIN && opaqueSMSBox(heartbeat.sms_out_v1, 24576)
+      ? {sms_out_v1: heartbeat.sms_out_v1} : {}),
     ...(Array.isArray(heartbeat.sim_slots) ? { sim_slots: simSlots(heartbeat.sim_slots) } : {}),
     agent_version: stringValue(heartbeat.agent_version),
     at_ok: heartbeat.at_ok,

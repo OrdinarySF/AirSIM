@@ -54,7 +54,7 @@ public final class MMSFileProvider extends ContentProvider {
       throw new FileNotFoundException("Invalid mode");
     if (!"r".equals(mode) && !u.getLastPathSegment().endsWith(".pdu"))
       throw new FileNotFoundException("Read only");
-    return ParcelFileDescriptor.open(resolve(u), ParcelFileDescriptor.parseMode(mode));
+    return HostMMS.open(getContext(), resolve(u), mode);
   }
 
   @Override
@@ -70,7 +70,7 @@ public final class MMSFileProvider extends ContentProvider {
       File f = resolve(u);
       MatrixCursor q =
           new MatrixCursor(new String[] {OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE});
-      q.addRow(new Object[] {f.getName(), f.length()});
+      q.addRow(new Object[] {f.getName(), HostMMS.size(f)});
       return q;
     } catch (Exception e) {
       throw new IllegalArgumentException(e);

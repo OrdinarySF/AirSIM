@@ -3,19 +3,42 @@ import Foundation
 import CryptoKit
 import WatchConnectivity
 
-/// 镜像 iPhone 通话状态，并为 Watch 发起的公网呼叫代理设备认证与拨号命令。
-/// Watch 的 CallKit 和 PCM 仍在手表执行；媒体密钥仅经实时 WC 回复交接，不持久化。
+/// 镜像 iPhone 通话状态并代理手表本地通话。手表不持有云端语音密钥。
 final class WatchCallCoordinator: NSObject, WCSessionDelegate {
     static let shared = WatchCallCoordinator()
 
+    private func handoffKey(_ credential: VoWLANCredential, _ instance: String) -> String {
+        let mac = HMAC<SHA256>.authenticationCode(for: Data("AirSIM/watch-handoff/1/\(instance)".utf8),
+            using: SymmetricKey(data: credential.secret))
+        return Data(mac).base64EncodedString()
+    }
+
     private var session: WCSession?
+    @MainActor private lazy var companion = CompanionChannel(.phone)
+    @MainActor private var selectedDirectory: URL?
+    @MainActor private var companionEpoch = UUID()
+
+    @MainActor
+    private func prepare(_ session: WCSession) -> Bool {
+        guard session.activationState == .activated, session.isPaired, session.isWatchAppInstalled,
+              let directory = session.watchDirectoryURL else { return false }
+        if directory != selectedDirectory || !companion.isActive {
+            companionEpoch = UUID()
+            companion.suspend()
+            do {
+                try companion.activate(CompanionKeychain.installation(in: directory))
+                selectedDirectory = directory
+                session.removeLegacyCompanionTransfers()
+            } catch { return false }
+        }
+        return true
+    }
+
     private(set) var lastPayload: WatchCallPayload?
     private var phoneAnswers = WatchPhoneAnswerTracker()
     private var pendingTerminals: [UUID: WatchCallPayload] = [:]
-    private var lastCloudMediaAllowed: Bool?
     private var pendingWatchDialID: UUID?
     private var cancelledWatchDialIDs = Set<UUID>()
-    private var watchOutgoingCall: (requestID: UUID, call: IncomingVoIPCall)?
     private weak var model: AppModel?
     private struct LocalWatchCall {
         let requestID: UUID?
@@ -40,11 +63,11 @@ final class WatchCallCoordinator: NSObject, WCSessionDelegate {
     }
     private let endReferenceKey = "airsim.watch.end-references.v1"
     private lazy var endReferences: [EndReference] = {
-        guard let data = UserDefaults.standard.data(forKey: endReferenceKey) else { return [] }
+        guard let data = UserDefaults.standard.local.data(forKey: endReferenceKey) else { return [] }
         return (try? JSONDecoder().decode([EndReference].self, from: data)) ?? []
     }()
     private func saveEndReferences() {
-        UserDefaults.standard.set(try? JSONEncoder().encode(endReferences), forKey: endReferenceKey)
+        UserDefaults.standard.local.set(try? JSONEncoder().encode(endReferences), forKey: endReferenceKey)
     }
 
     @MainActor
@@ -83,7 +106,6 @@ final class WatchCallCoordinator: NSObject, WCSessionDelegate {
 
     @MainActor
     func refreshMediaPolicy() {
-        lastCloudMediaAllowed = nil
         if let lastPayload { publish(lastPayload) }
     }
 
@@ -99,9 +121,6 @@ final class WatchCallCoordinator: NSObject, WCSessionDelegate {
             session.delegate = self
             session.activate()
             self.session = session
-#if DEBUG
-			print("[AirSIM iPhone WC] 已请求激活；paired=\(session.isPaired) watchAppInstalled=\(session.isWatchAppInstalled)")
-#endif
         }
     }
 
@@ -177,12 +196,10 @@ final class WatchCallCoordinator: NSObject, WCSessionDelegate {
             return
         }
         if let lastPayload,
-           lastCloudMediaAllowed == CloudModePreference.isEnabled(),
            lastPayload.isSamePresentation(as: payload) {
             return
         }
         lastPayload = payload
-        lastCloudMediaAllowed = CloudModePreference.isEnabled()
         send(payload)
     }
 
@@ -208,18 +225,19 @@ final class WatchCallCoordinator: NSObject, WCSessionDelegate {
                 pendingTerminals.removeValue(forKey: oldest)
             }
         }
-        guard let session, session.activationState == .activated else { return }
+        guard let session, prepare(session) else { return }
         var dictionary = payload.dictionary
-        dictionary["cloud_media_allowed"] = CloudModePreference.isEnabled()
+        dictionary["cloud_media_allowed"] = false
         var context = (lastPayload ?? payload).dictionary
-        context["cloud_media_allowed"] = CloudModePreference.isEnabled()
-        try? session.updateApplicationContext(context)
-        if session.isReachable {
-            session.sendMessage(dictionary, replyHandler: nil, errorHandler: nil)
-        }
-        // 状态转移用后台队列保证手表 App 暂未运行时仍能在下次唤醒后收敛；
-        // 实时接听/拒接不使用队列，避免延迟动作误操作下一通电话。
-        session.transferUserInfo(dictionary)
+        context["cloud_media_allowed"] = false
+        guard let event = try? companion.seal(dictionary, lane: .mirror) else { return }
+        // One authenticated message ID across live, background and snapshot deliveries.
+        // A late terminal for another call must not replace the current snapshot.
+        let snapshot = lastPayload == nil || lastPayload?.isSamePresentation(as: payload) == true
+            ? event : try? companion.seal(context, lane: .mirror)
+        if let snapshot { try? session.updateApplicationContext(snapshot.wire) }
+        if session.isReachable { session.sendMessage(event.wire, replyHandler: nil, errorHandler: nil) }
+        session.transferUserInfo(event.wire)
         if let uuid = payload.callUUID { pendingTerminals.removeValue(forKey: uuid) }
     }
 
@@ -235,22 +253,42 @@ final class WatchCallCoordinator: NSObject, WCSessionDelegate {
         activationDidCompleteWith activationState: WCSessionActivationState,
         error: Error?
     ) {
-#if DEBUG
-		print("[AirSIM iPhone WC] 激活完成；state=\(activationState.rawValue) context=\(session.receivedApplicationContext["event"] as? String ?? "无") error=\(error?.localizedDescription ?? "无")")
-#endif
-		guard activationState == .activated else { return }
-		let context = session.receivedApplicationContext
-		Task { @MainActor in
-			self.resendLastPayload()
-			guard !context.isEmpty else { return }
-			if !self.consumeWatchRegistration(context) { _ = await self.consumeWatchOwnership(context) }
-		}
-	}
+        guard activationState == .activated else { return }
+        Task { @MainActor in
+            guard self.prepare(session) else { return }
+            self.resendLastPayload()
+            await self.receiveUpdate(session.receivedApplicationContext, session: session)
+        }
+    }
 
-    nonisolated func sessionDidBecomeInactive(_ session: WCSession) {}
+    nonisolated func sessionDidBecomeInactive(_ session: WCSession) {
+        Task { @MainActor in self.suspendCompanion() }
+    }
+
+    @MainActor private func suspendCompanion() {
+        companionEpoch = UUID()
+        selectedDirectory = nil
+        companion.suspend()
+        pendingTerminals.removeAll()
+        if let id = pendingWatchDialID { cancelledWatchDialIDs.insert(id) }
+    }
 
     nonisolated func sessionDidDeactivate(_ session: WCSession) {
-        session.activate()
+        Task { @MainActor in
+            self.suspendCompanion()
+            try? self.companion.revoke()
+            session.activate()
+        }
+    }
+
+    nonisolated func sessionWatchStateDidChange(_ session: WCSession) {
+        Task { @MainActor in
+            guard session.activationState == .activated else { return }
+            if !session.isPaired || !session.isWatchAppInstalled {
+                self.suspendCompanion()
+                try? self.companion.revoke()
+            } else if self.prepare(session) { self.resendLastPayload() }
+        }
     }
 
     nonisolated func session(
@@ -258,27 +296,47 @@ final class WatchCallCoordinator: NSObject, WCSessionDelegate {
         didReceiveMessage message: [String: Any],
         replyHandler: @escaping ([String: Any]) -> Void
     ) {
-        NSLog("[AirSIM WatchRPC] received %@", message["action"] as? String ?? message["event"] as? String ?? "unknown")
+        let directory = session.watchDirectoryURL
         Task { @MainActor in
             let lease = WatchRequestExecutionLease()
             defer { lease.end() }
+            guard directory != nil, directory == session.watchDirectoryURL, self.prepare(session) else {
+                replyHandler([:])
+                return
+            }
+            let epoch = self.companionEpoch
+            await self.receiveSecureRequest(message, channel: self.companion, current: {
+                self.companionEpoch == epoch && session.activationState == .activated
+                    && session.isPaired && session.isWatchAppInstalled && session.watchDirectoryURL == directory
+            }, replyHandler: replyHandler)
+        }
+    }
+
+    @MainActor
+    func receiveSecureRequest(_ wire: [String: Any], channel: CompanionChannel,
+                              current: @escaping () -> Bool,
+                              replyHandler: @escaping ([String: Any]) -> Void) async {
+        do {
+            guard current() else { throw CompanionFailure.unavailable }
+            if let answer = try channel.enrollmentReply(wire) {
+                replyHandler(answer)
+                if answer["wc1-ready"] != nil { resendLastPayload() }
+                return
+            }
+            let request = try channel.open(wire, lane: .request)
+            let message = request.payload
             let started = DispatchTime.now().uptimeNanoseconds
-            let action = message["action"] as? String ?? message["event"] as? String ?? "unknown"
-            PushDiagnostics.record("收到 Watch 请求", fields: ["action": action, "app_state": String(UIApplication.shared.applicationState.rawValue)])
-            let upstreamReply = replyHandler
+            PushDiagnostics.record("收到 Watch 加密请求", fields: ["app_state": String(UIApplication.shared.applicationState.rawValue)])
+            let upstreamReply = WatchCompanionReplyOnce(replyHandler)
             let replyHandler: ([String: Any]) -> Void = { reply in
                 let ms = (DispatchTime.now().uptimeNanoseconds - started) / 1_000_000
-                NSLog("[AirSIM WatchRPC] replied %@ in %llu ms", action, ms)
-                PushDiagnostics.record("已回应 Watch 请求", fields: ["action": action, "duration_ms": String(ms), "ok": String(reply["ok"] as? Bool ?? false)])
-                upstreamReply(reply)
-            }
-            if self.consumeWatchRegistration(message) {
-                replyHandler(["ok": true])
-                return
-            }
-            if await self.consumeWatchOwnership(message) {
-                replyHandler(["ok": true])
-                return
+                PushDiagnostics.record("已回应 Watch 请求", fields: ["duration_ms": String(ms)])
+                guard current(), channel.binding == request.binding,
+                      let packet = try? channel.seal(reply, lane: .reply, replyingTo: request.reference) else {
+                    upstreamReply.send([:])
+                    return
+                }
+                upstreamReply.send(packet.wire)
             }
             guard let action = message["action"] as? String else {
                 replyHandler(["ok": false, "error": "missing_action"])
@@ -293,10 +351,10 @@ final class WatchCallCoordinator: NSObject, WCSessionDelegate {
                 return
             }
             if action == "status" {
-                if message["watch_direct_version"] as? Int == 2 {
+                if message["watch_direct_version"] as? Int == 2, message["lan_version"] as? Int == 1 {
                     var reply = self.lastPayload?.dictionary ?? [:]
                     reply["ok"] = true
-                    reply["cloud_media_allowed"] = CloudModePreference.isEnabled()
+                    reply["cloud_media_allowed"] = false
                     if let model = self.model {
                         reply["watch_direct_routes"] = model.localDevices.agentIDs.prefix(8).compactMap { id -> [String: Any]? in
                             guard PairedAndroidDeviceStore.records().contains(where: { $0.id == id }),
@@ -314,12 +372,16 @@ final class WatchCallCoordinator: NSObject, WCSessionDelegate {
                 }
                 if let payload = self.lastPayload {
                     replyHandler(payload.dictionary.merging([
-                        "ok": true, "cloud_media_allowed": CloudModePreference.isEnabled(),
+                        "ok": true, "cloud_media_allowed": false,
                     ]) { _, new in new })
                 } else {
                     replyHandler(["ok": true, "event": "watch_call_state", "call_id": "", "call_uuid": "", "phase": "idle", "updated_at": Date().timeIntervalSince1970,
-                                  "cloud_media_allowed": CloudModePreference.isEnabled()])
+                                  "cloud_media_allowed": false])
                 }
+                return
+            }
+            if (action == "dial" || action == "watch_local_answer") && message["lan_version"] as? Int != 1 {
+                replyHandler(["ok": false, "error": "请先更新手表以使用加密直连"])
                 return
             }
             if action == "dial" {
@@ -335,7 +397,9 @@ final class WatchCallCoordinator: NSObject, WCSessionDelegate {
                 await self.endPhoneMirror(message, replyHandler: replyHandler); return
             }
             if action == "watch_local_answer" {
-                await self.answerLocallyFromWatch(message, replyHandler: replyHandler)
+                await self.answerLocallyFromWatch(message, stillPaired: {
+                    current() && channel.binding == request.binding
+                }, replyHandler: replyHandler)
                 return
             }
             if action == "watch_local_dtmf" {
@@ -371,6 +435,9 @@ final class WatchCallCoordinator: NSObject, WCSessionDelegate {
             } catch {
                 replyHandler(["ok": false, "error": error.localizedDescription])
             }
+        } catch {
+            // No unverified return address for an encrypted error.
+            replyHandler([:])
         }
     }
 
@@ -411,19 +478,26 @@ final class WatchCallCoordinator: NSObject, WCSessionDelegate {
         guard !watchReplyInFlight else { fail("上一条短信仍在发送"); return }
         // Persist dispatch before I/O: a repeated WC message must not send another SMS,
         // including after process death or a lost acknowledgement.
-        guard let requestID = message["request_id"] as? String, UUID(uuidString: requestID) != nil else {
+        guard let requestID = message["request_id"] as? String, let smsID = UUID(uuidString: requestID) else {
             fail("请更新手表版本后重试"); return
         }
         let ledgerKey = "airsim.watch.sms-dispatch.v1"
-        var ledger = UserDefaults.standard.dictionary(forKey: ledgerKey) as? [String: Double] ?? [:]
+        let storage = UserDefaults.standard.local
+        let raw = storage.object(forKey: ledgerKey)
+        guard storage.available, raw == nil || raw is [String: Double] else {
+            replyHandler(["ok": false, "uncertain": true]); return
+        }
+        var ledger = raw as? [String: Double] ?? [:]
         let now = Date().timeIntervalSince1970
         guard WatchSMSDispatchPolicy.reserve(requestID, now: now, ledger: &ledger) else {
             replyHandler(["ok": false, "uncertain": true]); return
         }
-        UserDefaults.standard.set(ledger, forKey: ledgerKey)
+        guard storage.set(ledger, forKey: ledgerKey) else {
+            replyHandler(["ok": false, "uncertain": true]); return
+        }
         watchReplyInFlight = true
         defer { watchReplyInFlight = false }
-        switch await model.sendWatchSMSReply(recipient: recipient, body: body, agentID: agentID, slotID: slotID) {
+        switch await model.sendWatchSMSReply(recipient: recipient, body: body, agentID: agentID, slotID: slotID, requestID: smsID) {
         case .sent: replyHandler(["ok": true])
         case let .failed(message): fail(message)
         case .uncertain: replyHandler(["ok": false, "uncertain": true])
@@ -515,7 +589,7 @@ final class WatchCallCoordinator: NSObject, WCSessionDelegate {
             replyHandler(["ok": false, "error": "请输入有效的电话号码"])
             return
         }
-        guard pendingWatchDialID == nil, watchOutgoingCall == nil, localWatchCall == nil,
+        guard pendingWatchDialID == nil, localWatchCall == nil,
               CallKitController.shared.currentSystemCallUUID == nil,
               let model, !model.callLifecycleSnapshot.state.representsCall,
               model.deviceCallContext.reserveAdmission(requestID) else {
@@ -530,9 +604,9 @@ final class WatchCallCoordinator: NSObject, WCSessionDelegate {
         pendingWatchDialID = requestID
         defer {
             pendingWatchDialID = nil; cancelledWatchDialIDs.remove(requestID)
-            // Legacy Watch/cloud media keep the admission reservation for
+            // Legacy Watch media keep the admission reservation for
             // their whole call; owned local calls now hold the registry lease.
-            if model.deviceCalls.active != nil || (localWatchCall?.requestID != requestID && watchOutgoingCall?.requestID != requestID) {
+            if model.deviceCalls.active != nil || localWatchCall?.requestID != requestID {
                 model.deviceCallContext.releaseAdmission(requestID)
             }
         }
@@ -546,10 +620,13 @@ final class WatchCallCoordinator: NSObject, WCSessionDelegate {
                 localWatchCall = LocalWatchCall(requestID: requestID, callID: owned.presentationID,
                     uuid: owned.route.systemUUID, api: owned.api, backendID: owned.backendID, agentID: owned.route.key.agentID)
                 monitorLocalAudio(callID: owned.presentationID, backendID: owned.backendID, api: owned.api)
+                let instance = model.watchCanonicalCallID(uuid: owned.route.systemUUID,
+                    agentID: owned.route.key.agentID) ?? owned.backendID
                 replyHandler(["ok": true, "request_id": requestID.uuidString,
                     "call_id": owned.presentationID, "call_uuid": owned.route.systemUUID.uuidString,
                     "agent_id": owned.route.key.agentID, "number": number, "media_route": "vowlan",
-                    "pcm_host": endpoint.host, "pcm_port": Int(endpoint.pcmPort), "pcm_secret": credential.encodedSecret,
+                    "pcm_host": endpoint.host, "pcm_port": Int(endpoint.pcmPort),
+                    "pcm_secret": handoffKey(credential, instance), "clock_offset": credential.clockOffset,
                     "pcm_tls": endpoint.usesTLS,
                     "expires_at": Date().addingTimeInterval(300).timeIntervalSince1970])
                 return
@@ -582,59 +659,12 @@ final class WatchCallCoordinator: NSObject, WCSessionDelegate {
                     "number": number, "media_route": "vowlan",
                     "pcm_host": endpoint.host, "pcm_port": Int(endpoint.pcmPort),
                     "pcm_tls": endpoint.usesTLS,
-                    "pcm_secret": credential.encodedSecret,
+                    "pcm_secret": handoffKey(credential, record.androidID ?? record.id), "clock_offset": credential.clockOffset,
                     "expires_at": Date().addingTimeInterval(300).timeIntervalSince1970,
                 ])
                 return
             }
-            guard CloudModePreference.isEnabled() else {
-                replyHandler(["ok": false, "error": "VoWLAN 不可达，且云端模式未开启"])
-                return
-            }
-            let status = try await VoIPPushController.shared.fetchCloudAgentStatus()
-            let target = try CloudAgentRouting.select(boundAgentID: boundAtStart,
-                agents: status.agents.filter { PairedAndroidDeviceStore.permits($0.agentID) },
-                relayRoutingVersion: status.commandRoutingVersion)
-            guard !cancelledWatchDialIDs.contains(requestID) else {
-                replyHandler(["ok": false, "error": "已取消拨号"])
-                return
-            }
-            // 没有可验证的本地 VoWLAN 时才回退公网 PCM。
-            let outgoing = try await VoIPPushController.shared.startCloudOutgoingCall(
-                number: number, target: target, operationID: requestID, mediaTransport: .legacyPCM, timeout: 15
-            )
-            guard !cancelledWatchDialIDs.contains(requestID) else {
-                await endAbandonedWatchCall(outgoing)
-                replyHandler(["ok": false, "error": "已取消拨号"])
-                return
-            }
-            guard outgoing.requestedMediaTransport == .legacyPCM,
-                  let authenticatedURL = outgoing.authenticatedMediaURL,
-                  var components = URLComponents(url: authenticatedURL, resolvingAgainstBaseURL: false),
-                  let secret = components.queryItems?.first(where: { $0.name == "token" })?.value else {
-                await endAbandonedWatchCall(outgoing)
-                replyHandler(["ok": false, "error": "云端未提供 Watch 可用的 PCM 音频"])
-                return
-            }
-            components.queryItems = nil
-            guard let mediaURL = components.url else {
-                await endAbandonedWatchCall(outgoing)
-                replyHandler(["ok": false, "error": "云端音频地址无效"])
-                return
-            }
-            watchOutgoingCall = (requestID, outgoing)
-            replyHandler([
-                "ok": true,
-                "request_id": requestID.uuidString,
-                "call_id": outgoing.callID,
-                "call_uuid": outgoing.uuid.uuidString,
-                "agent_id": outgoing.agentID ?? "",
-                "generation": outgoing.generation,
-                "number": number,
-                "call_secret": secret,
-                "media_url": mediaURL.absoluteString,
-                "expires_at": outgoing.expiresAt?.timeIntervalSince1970 ?? Date().addingTimeInterval(300).timeIntervalSince1970,
-            ])
+            replyHandler(["ok": false, "error": "手表尚不支持加密云端语音，请连接 VoWLAN 或在 iPhone 拨打"])
         } catch {
             replyHandler(["ok": false, "error": error.localizedDescription])
         }
@@ -653,15 +683,8 @@ final class WatchCallCoordinator: NSObject, WCSessionDelegate {
                     if localWatchCall?.callID == active.callID { localWatchCall = nil }
                     model?.deviceCallContext.releaseAdmission(requestID)
                 } catch {
-                    NSLog("[AirSIM Watch Dial] VoWLAN 取消失败：%@", error.localizedDescription)
                 }
             }
-        }
-        if let active = watchOutgoingCall, active.requestID == requestID {
-            watchOutgoingCall = nil
-            model?.deviceCallContext.releaseAdmission(requestID)
-            cancelledWatchDialIDs.remove(requestID)
-            Task { await endAbandonedWatchCall(active.call) }
         }
     }
 
@@ -679,7 +702,7 @@ final class WatchCallCoordinator: NSObject, WCSessionDelegate {
 
     @MainActor
     func answerLocallyFromWatch(
-        _ message: [String: Any], replyHandler: @escaping ([String: Any]) -> Void
+        _ message: [String: Any], stillPaired: () -> Bool = { true }, replyHandler: @escaping ([String: Any]) -> Void
     ) async {
         guard let callID = message["call_id"] as? String, !callID.isEmpty,
               let uuid = (message["call_uuid"] as? String).flatMap(UUID.init(uuidString:)),
@@ -697,16 +720,16 @@ final class WatchCallCoordinator: NSObject, WCSessionDelegate {
         guard let api = owned?.api ?? scopedAPI ?? legacy?.0,
               case let .vowlan(endpoint, credential) = AppModel.pcmRouteForWatch(api.route) else {
             replyHandler(["ok": false, "error": "VoWLAN 未就绪",
-                          "cloud_media_allowed": CloudModePreference.isEnabled()])
+                          "cloud_media_allowed": false])
             return
         }
         do {
             guard let current = try await api.callStatus().active,
                   [current.id, current.androidID, current.sourceCallID].compactMap({ $0 }).contains(owned?.backendID ?? callID),
                   ["incoming", "waiting"].contains(current.state),
-                  !abandonedAnswers.contains(uuid), localWatchCall == nil else {
+                  !abandonedAnswers.contains(uuid), localWatchCall == nil, stillPaired() else {
                 replyHandler(["ok": false, "error": "来电已失效",
-                              "cloud_media_allowed": CloudModePreference.isEnabled()])
+                              "cloud_media_allowed": false])
                 return
             }
             localWatchCall = LocalWatchCall(requestID: nil, callID: callID, uuid: uuid, api: api,
@@ -726,13 +749,13 @@ final class WatchCallCoordinator: NSObject, WCSessionDelegate {
             replyHandler([
                 "ok": true, "call_id": callID, "call_uuid": uuid.uuidString,
                 "media_route": "vowlan", "pcm_host": endpoint.host,
-                "pcm_port": Int(endpoint.pcmPort), "pcm_secret": credential.encodedSecret,
+                "pcm_port": Int(endpoint.pcmPort), "pcm_secret": handoffKey(credential, current.androidID ?? current.id), "clock_offset": credential.clockOffset,
                 "pcm_tls": endpoint.usesTLS,
-                "cloud_media_allowed": CloudModePreference.isEnabled(),
+                "cloud_media_allowed": false,
             ])
         } catch {
             replyHandler(["ok": false, "error": error.localizedDescription,
-                          "cloud_media_allowed": CloudModePreference.isEnabled()])
+                          "cloud_media_allowed": false])
         }
     }
 
@@ -902,90 +925,35 @@ final class WatchCallCoordinator: NSObject, WCSessionDelegate {
                 }
                 try? await Task.sleep(for: .milliseconds(500))
             }
-            NSLog("[AirSIM Watch] VoWLAN 音频主机注册超时；call=%@", callID)
-        }
-    }
-
-    @MainActor
-    private func endAbandonedWatchCall(_ call: IncomingVoIPCall) async {
-        guard let credentials = VoIPPushController.shared.cloudCallControlCredentials() else { return }
-        let envelope = CloudCallControlEnvelope(
-            action: "end", callID: call.callID, callUUID: call.uuid.uuidString.lowercased(),
-            generation: call.generation, commandID: UUID().uuidString.lowercased(),
-            traceID: "watch-dial-abort-\(UUID().uuidString.lowercased())"
-        )
-        do {
-            let receipt = try await CloudCallControlClient.submit(envelope: envelope, credentials: credentials)
-            Task {
-                do {
-                    let final = receipt.isFinal ? receipt : try await CloudCallControlClient.awaitFinalReceipt(
-                        envelope: envelope, credentials: credentials
-                    )
-                    if final.status != "completed" || final.result?.ended != true {
-                        NSLog("[AirSIM Watch Dial] 模块未确认挂断：%@", final.error ?? final.status)
-                    }
-                } catch {
-                    NSLog("[AirSIM Watch Dial] 等待模块挂断确认失败：%@", error.localizedDescription)
-                }
-            }
-        } catch {
-            // 已拨号但交接失败必须可诊断，不能悄悄遗留蜂窝通话。
-            NSLog("[AirSIM Watch Dial] 取消呼出失败：%@", error.localizedDescription)
         }
     }
 
     nonisolated func session(_ session: WCSession, didReceiveMessage message: [String: Any]) {
-        Task { @MainActor in
-            let lease = WatchRequestExecutionLease()
-            defer { lease.end() }
-            if message["action"] as? String == "cancel_dial" {
-                self.cancelWatchDial(message)
-                return
-            }
-            if message["action"] as? String == "watch_local_end" {
-                await self.endLocalWatchCall(message, replyHandler: { _ in })
-                return
-            }
-            if message["action"] as? String == "watch_local_reject" {
-                await self.rejectLocalWatchCall(message, replyHandler: { _ in })
-                return
-            }
-            if !self.consumeWatchRegistration(message) { _ = await self.consumeWatchOwnership(message) }
-        }
+        Task { @MainActor in await self.receiveUpdate(message, session: session) }
     }
 
     nonisolated func session(_ session: WCSession, didReceiveUserInfo userInfo: [String: Any] = [:]) {
-        Task { @MainActor in
-            let lease = WatchRequestExecutionLease()
-            defer { lease.end() }
-            if userInfo["action"] as? String == "watch_local_end" {
-                await self.endLocalWatchCall(userInfo, replyHandler: { _ in })
-                return
-            }
-            if userInfo["action"] as? String == "watch_local_reject" {
-                await self.rejectLocalWatchCall(userInfo, replyHandler: { _ in })
-                return
-            }
-            if !self.consumeWatchRegistration(userInfo) { _ = await self.consumeWatchOwnership(userInfo) }
-        }
+        Task { @MainActor in await self.receiveUpdate(userInfo, session: session, allowEnd: true) }
     }
 
-    nonisolated func session(
-        _ session: WCSession,
-        didReceiveApplicationContext applicationContext: [String: Any]
-    ) {
-        Task { @MainActor in
-            let lease = WatchRequestExecutionLease()
-            defer { lease.end() }
-            if applicationContext["action"] as? String == "watch_local_end" {
-                await self.endLocalWatchCall(applicationContext, replyHandler: { _ in })
-                return
+    nonisolated func session(_ session: WCSession, didReceiveApplicationContext context: [String: Any]) {
+        Task { @MainActor in await self.receiveUpdate(context, session: session) }
+    }
+
+    @MainActor
+    private func receiveUpdate(_ wire: [String: Any], session: WCSession, allowEnd: Bool = false) async {
+        guard prepare(session) else { return }
+        let lease = WatchRequestExecutionLease()
+        defer { lease.end() }
+        if let update = try? companion.open(wire, lane: .update) {
+            if !consumeWatchRegistration(update.payload) { _ = await consumeWatchOwnership(update.payload) }
+        } else if allowEnd, let backup = try? companion.open(wire, lane: .endBackup) {
+            let message = backup.payload
+            switch message["action"] as? String {
+            case "watch_local_end": await endLocalWatchCall(message, replyHandler: { _ in })
+            case "watch_local_reject": await rejectLocalWatchCall(message, replyHandler: { _ in })
+            default: break
             }
-            if applicationContext["action"] as? String == "watch_local_reject" {
-                await self.rejectLocalWatchCall(applicationContext, replyHandler: { _ in })
-                return
-            }
-            if !self.consumeWatchRegistration(applicationContext) { _ = await self.consumeWatchOwnership(applicationContext) }
         }
     }
 
@@ -994,11 +962,8 @@ final class WatchCallCoordinator: NSObject, WCSessionDelegate {
         guard message["event"] as? String == "watch_voip_registration",
               let token = message["watch_voip_token"] as? String,
               let bundleID = message["watch_bundle_id"] as? String,
-              !token.isEmpty, !bundleID.isEmpty else { return false }
+              !bundleID.isEmpty else { return false }
         VoIPPushController.shared.storeWatchVoIPRegistration(token: token, bundleID: bundleID)
-#if DEBUG
-		print("[AirSIM iPhone WC] 已接收 Watch VoIP token；字符数=\(token.count)")
-#endif
         return true
     }
 
@@ -1025,11 +990,6 @@ final class WatchCallCoordinator: NSObject, WCSessionDelegate {
             // can be suspended as soon as watchOS closes its call screen.
             await endLocalWatchCall(message, replyHandler: { _ in })
             return true
-        }
-        if let active = watchOutgoingCall, active.call.callID == callID, active.call.uuid == uuid,
-           phase == WatchCallPhase.ended.rawValue {
-            model?.deviceCallContext.releaseAdmission(active.requestID)
-            watchOutgoingCall = nil
         }
         let controller = model?.callKit ?? CallKitController.shared
         guard controller.matchesCurrentCall(callID: callID, uuid: uuid) else { return true }

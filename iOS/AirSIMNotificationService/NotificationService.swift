@@ -1,118 +1,113 @@
 import UserNotifications
 
-/// Replaces the Relay's placeholder ("AirSIM／新短信") for end-to-end encrypted SMS (issue #24) with
-/// the decrypted sender and text, using the key the app keeps in the shared keychain group. Other
-/// pushes pass through unchanged, except scoped missed-call alerts which replace
-/// stale ringing/local notifications. Decryption remains synchronous.
+/// Only authenticated inbox content can replace the generic encrypted wakeup.
+/// Neither delivered userInfo nor the grouping key contains the sender.
 final class NotificationService: UNNotificationServiceExtension {
     private let completionLock = NSLock()
     private var handler: ((UNNotificationContent) -> Void)?
     private var bestContent: UNMutableNotificationContent?
 
-    private func finish(_ content: UNNotificationContent) {
+    private func finish(_ content: UNMutableNotificationContent, authenticatedSMS: Bool = false,
+                        replacing stale: [String] = []) {
         completionLock.lock()
         let completion = handler
         handler = nil
         completionLock.unlock()
-        completion?(content)
+        guard let completion else { return }
+        if authenticatedSMS {
+            // Only the winning callback may withdraw an earlier notification.
+            if !stale.isEmpty {
+                content.sound = nil
+                content.interruptionLevel = .passive
+                UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: stale)
+            }
+            content.threadIdentifier = "airsim-sms"
+            if !SMSPreviewPreference.enabled {
+                content.title = "AirSIM"
+                content.subtitle = ""
+                content.body = "新短信"
+            }
+        }
+        completion(content)
     }
 
     override func serviceExtensionTimeWillExpire() {
         if let bestContent { finish(bestContent) }
     }
+
+    private static func inboxFields(_ content: UNNotificationContent) -> [AnyHashable: Any] {
+        content.userInfo.filter { ["box", "id", "n", "ct"].contains($0.key as? String ?? "") }
+    }
+
     override func didReceive(_ request: UNNotificationRequest,
                              withContentHandler contentHandler: @escaping (UNNotificationContent) -> Void) {
-        guard let content = request.content.mutableCopy() as? UNMutableNotificationContent else {
-            contentHandler(request.content)
-            return
-        }
+        let content = request.content.mutableCopy() as? UNMutableNotificationContent ?? UNMutableNotificationContent()
+        // Never pass through an old or unauthenticated alert, even at timeout.
+        content.title = "AirSIM"
+        content.subtitle = ""
+        content.body = "收到加密通知，请解锁查看"
+        content.threadIdentifier = ""
+        content.categoryIdentifier = ""
+        content.attachments = []
+        content.userInfo = Self.inboxFields(request.content)
         handler = contentHandler
-        bestContent = content
-        if content.userInfo["event"] as? String == "call_owner",
-           content.userInfo["notification_status"] as? String == "missed",
-           let agent = content.userInfo["agent_id"] as? String, !agent.isEmpty,
-           let call = content.userInfo["call_id"] as? String, !call.isEmpty {
-            // Also reconcile when the host is suspended: a late APNs alert
-            // replaces the local fallback and the ringing mirror, never SMS.
-            let info = content.userInfo
-            UNUserNotificationCenter.current().getDeliveredNotifications { delivered in
-                let stale = delivered.filter {
-                    let old = $0.request.content.userInfo
-                    guard ["AIRSIM_INCOMING_CALL", "AIRSIM_INCOMING_CALL_MIRROR", "AIRSIM_MISSED_CALL"]
-                        .contains($0.request.content.categoryIdentifier),
-                        old["agent_id"] as? String == agent, old["call_id"] as? String == call else { return false }
-                    if let a = info["generation"] as? NSNumber, let b = old["generation"] as? NSNumber, a != b { return false }
-                    if let a = info["call_uuid"] as? String, let b = old["call_uuid"] as? String, a != b { return false }
-                    return true
-                }.map { $0.request.identifier }
-                UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: stale)
-                self.finish(content)
-            }
-            return
-        }
-        let outcome = E2ESMSPush.open(request.content.userInfo, store: KeychainE2EKeyStore.shared)
-        if let notification = E2ESMSPush.notification(for: outcome) {
-            content.title = notification.title
-            if let subtitle = notification.subtitle { content.subtitle = subtitle }
-            content.body = notification.body
-            if let thread = notification.threadIdentifier { content.threadIdentifier = thread }
-        }
-        guard content.userInfo["event"] as? String == "incoming_sms" else {
-            finish(content)
-            return
-        }
-        let carrier = SMSCarrierDelivery(info: content.userInfo, outcome: outcome)
+        bestContent = content.mutableCopy() as? UNMutableNotificationContent
+        guard let info = CloudInbox.open(request.content.userInfo) else { finish(content); return }
+        let outcome = E2ESMSPush.open(info, store: KeychainE2EKeyStore.shared)
+        guard case .decrypted = outcome, let notification = E2ESMSPush.notification(for: outcome)
+        else { finish(content); return }
+        content.title = notification.title
+        content.subtitle = notification.subtitle ?? ""
+        content.body = notification.body
+        let carrier = SMSCarrierDelivery(info: info, outcome: outcome)
         UNUserNotificationCenter.current().getDeliveredNotifications { delivered in
             var stale = delivered.filter {
-                SMSNotificationIdentity.matches(content.userInfo, other: $0.request.content.userInfo,
+                SMSNotificationIdentity.matches(info, other: CloudInbox.open($0.request.content.userInfo) ?? [:],
                     identifier: $0.request.identifier)
             }.map { $0.request.identifier }
             if let carrier, let prior = Self.carrierCopy(of: carrier, in: delivered) {
-                stale.append(prior.identifier)
+                stale.append(prior.request.identifier)
                 if carrier.isPreview {
-                    // The host might never have saved the original. Keep its
-                    // entire verified payload (including the E2E delivery ID)
-                    // so tapping the replacement still opens the numeric thread.
-                    content.userInfo = prior.content.userInfo
-                    content.title = prior.content.title
-                    content.subtitle = prior.content.subtitle
-                    content.body = SMSCarrierDelivery.unpadded(prior.content.body)
-                    content.threadIdentifier = prior.content.threadIdentifier
+                    // Keep the authenticated numeric delivery for a cold tap.
+                    // Its old display might be redacted or predate an opt-out.
+                    content.userInfo = Self.inboxFields(prior.request.content)
+                    content.title = prior.notification.title
+                    content.subtitle = prior.notification.subtitle ?? ""
+                    content.body = prior.notification.body
                 }
                 // Do not pair this notification again with another real SMS.
                 content.userInfo["airsim_carrier_pair"] = true
             }
-            if !stale.isEmpty {
-                // A delayed APNs replaces the local fallback (or an APNs retry)
-                // without a second sound/banner, even while the host is suspended.
-                content.sound = nil
-                content.interruptionLevel = .passive
-                UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: stale)
-            }
-            self.finish(content)
+            self.finish(content, authenticatedSMS: true, replacing: stale)
         }
+    }
+
+    private struct CarrierCopy {
+        let delivery: SMSCarrierDelivery
+        let request: UNNotificationRequest
+        let notification: E2ESMSPush.Notification
     }
 
     /// The app can be suspended. Resolve a second transport from validated
     /// push payloads only, never from the displayed title or a guessed number.
     private static func carrierCopy(of current: SMSCarrierDelivery,
-                                    in delivered: [UNNotification]) -> UNNotificationRequest? {
-        var candidates: [(SMSCarrierDelivery, UNNotificationRequest)] = []
+                                    in delivered: [UNNotification]) -> CarrierCopy? {
+        var candidates: [CarrierCopy] = []
         let cutoff = Date().addingTimeInterval(-90)
         for previous in delivered where previous.date >= cutoff {
             let request = previous.request
-            let info = request.content.userInfo
-            guard request.trigger is UNPushNotificationTrigger,
+            guard request.trigger is UNPushNotificationTrigger, let info = CloudInbox.open(request.content.userInfo),
                   info["event"] as? String == "incoming_sms",
                   info["agent_id"] as? String == current.key.agent,
                   info["delivery_id"] as? String != current.deliveryID,
-                  info["airsim_carrier_pair"] as? Bool != true else { continue }
+                  request.content.userInfo["airsim_carrier_pair"] as? Bool != true else { continue }
             let outcome = E2ESMSPush.open(info, store: KeychainE2EKeyStore.shared)
-            if let item = SMSCarrierDelivery(info: info, outcome: outcome) {
-                candidates.append((item, request))
+            if case .decrypted = outcome, let item = SMSCarrierDelivery(info: info, outcome: outcome),
+               let notification = E2ESMSPush.notification(for: outcome) {
+                candidates.append(CarrierCopy(delivery: item, request: request, notification: notification))
             }
         }
-        guard let match = current.counterpart(in: candidates.map({ $0.0 })) else { return nil }
-        return candidates.first { $0.0.deliveryID == match.deliveryID }?.1
+        guard let match = current.counterpart(in: candidates.map(\.delivery)) else { return nil }
+        return candidates.first { $0.delivery.deliveryID == match.deliveryID }
     }
 }

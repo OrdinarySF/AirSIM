@@ -44,6 +44,7 @@ public final class CallScreenActivity extends Activity {
   protected void onCreate(Bundle state) {
     LocalPhoneUI.theme(this);
     super.onCreate(state);
+    state = HostScreen.restore(state, "call-screen");
     setShowWhenLocked(true);
     setTurnScreenOn(true);
     callID =
@@ -106,7 +107,7 @@ public final class CallScreenActivity extends Activity {
         () ->
             new AlertDialog.Builder(this)
                 .setItems(
-                    new String[] {"添加通话", "查看短信"},
+                    new String[] {"添加通话", HostProfile.PERSONAL ? "短信转发" : "查看短信"},
                     (d, i) ->
                         unlocked(
                             () ->
@@ -351,7 +352,9 @@ public final class CallScreenActivity extends Activity {
 
   @Override
   protected void onSaveInstanceState(Bundle state) {
-    state.putString("call_id", callID);
+    Bundle saved = new Bundle();
+    saved.putString("call_id", callID);
+    HostScreen.save(saved, state, "call-screen");
     super.onSaveInstanceState(state);
   }
 

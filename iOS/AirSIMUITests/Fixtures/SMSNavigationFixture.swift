@@ -39,6 +39,21 @@ struct SMSNavigationFixture {
             SMSSIMPreference.forget(agentID: agentID)
             SMSSIMPreference.remember(agentID: agentID, slots: slots)
         }
+        let scenario = ProcessInfo.processInfo.environment["AIRSIM_PERSONAL_SCENARIO"]
+        let dual = scenario == "multi" || scenario == "offline"
+        if dual {
+            arguments[ConnectionModePreference.key] = AirSIMConnectionMode.cloud.rawValue
+            arguments[AndroidAgentBindingPreference.key] = "fixture-main"
+            arguments[CloudSignalingPreference.key] = false
+        }
+        if ProcessInfo.processInfo.environment["AIRSIM_UI_SMS_SIM"] == "1" {
+            arguments["airsim.paired-android-devices.v1"] = try! JSONEncoder().encode([
+                PairedAndroidDeviceRecord(id: "sms-sim-fixture", deviceName: "Android", agentKind: "standalone")
+            ])
+        }
+        if scenario != nil {
+            arguments["airsim.paired-android-devices.v1"] = try! JSONEncoder().encode([PairedAndroidDeviceRecord]())
+        }
         UserDefaults.standard.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain)
         let defaults = UserDefaults(suiteName: "AirSIM.UITest.\(UUID().uuidString)")!
         defaults.set(true, forKey: "airsim.first-connection-complete")
@@ -47,7 +62,7 @@ struct SMSNavigationFixture {
             .appendingPathComponent("AirSIM-UI-\(UUID().uuidString)", isDirectory: true))
         let content = ProcessInfo.processInfo.environment["AIRSIM_UI_CODE_SMS"] == "1"
             ? "【AirSIM测试】验证码：123456，5分钟内有效。请勿泄露。" : "test message"
-        if ProcessInfo.processInfo.environment["AIRSIM_STORE_SCREENSHOTS"] != "1" {
+        if scenario == nil, ProcessInfo.processInfo.environment["AIRSIM_STORE_SCREENSHOTS"] != "1" {
             history.saveMessages([SMSMessage(sender: "sms-navigation-fixture", content: content,
                 code: nil, timestamp: Date(timeIntervalSince1970: 1_790_000_000), deliveryID: "navigation-fixture")])
         }
@@ -94,10 +109,55 @@ struct SMSNavigationFixture {
                            timestamp: now.addingTimeInterval(-172800), simSlot: "SIM 1")
             ])
         }
+        let now = Date()
+        let stamp = Int(now.timeIntervalSince1970 * 1000)
+        let status = try! JSONDecoder().decode(CloudAgentStatus.self, from: Data("""
+        {"cloud_online":true,"capabilities":{"agent_command_routing":1},"agents":[
+          {"agent_id":"fixture-main","device_name":"Galaxy S","cloud_online":\(scenario == "multi"),
+           "battery":{"percent":76,"charging":false,"observed_at_ms":\(stamp)},"sim_slots":[
+             {"id":"line-a","label":"SIM 1","slot_index":0,"carrier_name":"Example Mobile","default":true,"signal":{"level":4,"observed_at_ms":\(stamp)}},
+             {"id":"line-b","label":"SIM 2","slot_index":1,"carrier_name":"Example Tel","is_default_sms":true,"signal":{"level":2,"observed_at_ms":\(stamp)}}]},
+          {"agent_id":"fixture-spare","device_name":"Pixel","cloud_online":false,
+           "sim_slots":[{"id":"line-c","label":"SIM 1","slot_index":0,"carrier_name":"Example Wireless"}]}]}
+        """.utf8))
+        if dual {
+            arguments["airsim.paired-android-devices.v1"] = try! JSONEncoder().encode(status.agents.map {
+                PairedAndroidDeviceRecord(id: $0.agentID, deviceName: $0.deviceName!, agentKind: "standalone")
+            })
+            UserDefaults.standard.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain)
+            history.saveMessages([
+                SMSMessage(sender: "2025550101", content: "周末的展览，下午三点见。", code: nil,
+                           timestamp: now.addingTimeInterval(-2400), sourceAgentID: "fixture-main", simSlot: "SIM 1"),
+                SMSMessage(sender: "2025550101", content: "好，入口见。", code: nil,
+                           timestamp: now.addingTimeInterval(-2100), direction: .outgoing, sourceAgentID: "fixture-main", simSlot: "SIM 1"),
+                SMSMessage(sender: "2025550101", content: "【示例】验证码 123456，五分钟内有效。", code: nil,
+                           timestamp: now.addingTimeInterval(-360), sourceAgentID: "fixture-main", simSlot: "SIM 2"),
+                SMSMessage(sender: "2025550102", content: "Remember to bring your ticket.", code: nil,
+                           timestamp: now.addingTimeInterval(-3600), sourceAgentID: "fixture-spare", simSlot: "SIM 1"),
+                SMSMessage(sender: "2025550103", content: "快递已放在前台。", code: nil,
+                           timestamp: now.addingTimeInterval(-6800), sourceAgentID: "fixture-main", simSlot: "SIM 1")
+            ])
+        }
+        if scenario != nil { defaults.set(PhoneTab.phone.rawValue, forKey: "airsim.selected-tab") }
         let contactCache = ContactCacheStore(fileURL: FileManager.default.temporaryDirectory
             .appendingPathComponent("AirSIM-UI-contacts-\(UUID().uuidString).json"))
+        let kit = CallKitController(observesSystemCallbacks: false)
         let model = AppModel(contactStore: ContactStore(fetcher: NavigationContactFetcher(), cache: contactCache),
-                             historyStore: history)
+            callKitController: kit, historyStore: history, cloudStatusFetcher: { status },
+            cloudOutgoingStarter: { _, _, _, _ in throw URLError(.notConnectedToInternet) })
+        kit.setEnabled(false)
+        if dual {
+            model.acceptCloudDiagnosticStatus(status)
+            let calls = (0..<4).map { index in
+                let date = now.addingTimeInterval(-Double([120, 1080, 4200, 11000][index]))
+                return CallRecord(id: "sample-\(index)", index: 0, direction: index == 1 ? "outgoing" : "incoming",
+                    state: "ended", number: "202555010\(index + 1)", startedAt: date, updatedAt: date, endedAt: date,
+                    missed: index == 0, sourceAgentID: index == 2 ? "fixture-spare" : index == 3 ? nil : "fixture-main",
+                    slotIndex: index == 0 ? 1 : index == 3 ? nil : 0)
+            }
+            history.saveCallHistory(calls)
+            model.callHistory = calls
+        }
         model.messages = history.loadMessages()
         if ProcessInfo.processInfo.environment["AIRSIM_UI_SMS_NOTIFICATION"] == "1" {
             IncomingSMSPresentationRequest.markPending(sender: "sms-navigation-fixture")
@@ -124,7 +184,7 @@ private struct NavigationContactFetcher: ContactFetching {
     func authorizationState() -> ContactAuthorizationState { .authorized }
     func requestAccess() async throws -> Bool { true }
     func fetchAll() throws -> [ContactStore.Contact] {
-        if ProcessInfo.processInfo.environment["AIRSIM_STORE_SCREENSHOTS"] == "1" {
+        if ProcessInfo.processInfo.environment["AIRSIM_STORE_SCREENSHOTS"] == "1" || ProcessInfo.processInfo.environment["AIRSIM_PERSONAL_SCENARIO"] == "multi" {
             return [
                 .init(id: "store-alex", name: "Alex", phones: ["2025550101"], emails: [], photoData: nil),
                 .init(id: "store-sam", name: "Sam", phones: ["2025550102"], emails: [], photoData: nil),

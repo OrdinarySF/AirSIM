@@ -39,6 +39,11 @@ final class LocalSMSNotifications {
                     open,
                     PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE))
             .setAutoCancel(true);
+    if (HostPreferences.PRIVATE) {
+      builder.setPublicVersion(new Notification.Builder(c, "local-sms")
+          .setSmallIcon(android.R.drawable.stat_notify_chat)
+          .setContentTitle("AirSIM").setContentText("新短信").build());
+    }
     if (DefaultSMSRole.held(c) && !SMSPayloadPolicy.normalizeDestination(peer).isEmpty()) {
       ArrayList<String> ids = new ArrayList<>();
       try {

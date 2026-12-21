@@ -64,7 +64,7 @@ public final class ShizukuBridgeUserService extends Binder {
     private final PCMHealthEvidence pcmEvidence = new PCMHealthEvidence();
 
     public ShizukuBridgeUserService() {
-        Log.i(TAG, "created without context uid=" + Process.myUid());
+        if (!HostPreferences.PRIVATE) Log.i(TAG, "created without context uid=" + Process.myUid());
     }
 
     public ShizukuBridgeUserService(Context context) {
@@ -72,7 +72,7 @@ public final class ShizukuBridgeUserService extends Binder {
         sourceApk = context.getApplicationInfo().sourceDir;
         packageName = context.getPackageName();
         standalonePCM = RuntimeMode.isStandalone(context);
-        Log.i(TAG, "created uid=" + Process.myUid());
+        if (!HostPreferences.PRIVATE) Log.i(TAG, "created uid=" + Process.myUid());
     }
 
     @Override protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
@@ -84,6 +84,11 @@ public final class ShizukuBridgeUserService extends Binder {
         if (code == DESTROY_TRANSACTION || code == DESTROY_TRANSACTION_AIDL) {
             destroy();
             return true;
+        }
+        if (HostProfile.PERSONAL && (serviceContext == null ||
+                (Binder.getCallingUid() != serviceContext.getApplicationInfo().uid
+                    && !(Binder.getCallingUid() == 0 && Process.myUid() == 0)))) {
+            throw new SecurityException("unauthorized bridge caller");
         }
         data.enforceInterface(PrivilegedBridgeProtocol.DESCRIPTOR);
         try {
@@ -121,7 +126,7 @@ public final class ShizukuBridgeUserService extends Binder {
             reply.writeString(result);
             return true;
         } catch (Throwable error) {
-            Log.e(TAG, "transaction failed code=" + code, error);
+            Log.e(TAG, "transaction failed code=" + code, HostPreferences.PRIVATE ? null : error);
             reply.writeException(new IllegalStateException(safeMessage(error)));
             return true;
         }
@@ -173,10 +178,10 @@ public final class ShizukuBridgeUserService extends Binder {
             } else {
                 manager.sendMultipartTextMessage(destination, null, parts, sentIntents, null);
             }
-            Log.i(TAG, "shizuku_sms_accepted segments=" + parts.size());
+            if (!HostPreferences.PRIVATE) Log.i(TAG, "shizuku_sms_accepted segments=" + parts.size());
             return "ok:" + parts.size();
         } catch (SecurityException error) {
-            Log.w(TAG, "shizuku_sms_permission_denied");
+            if (!HostPreferences.PRIVATE) Log.w(TAG, "shizuku_sms_permission_denied");
             return "error:" + ("send".equals(stage) ? "send_unknown:" : "prepare:") + "SecurityException";
         } catch (Exception error) {
             StringBuilder frames = new StringBuilder();
@@ -184,7 +189,7 @@ public final class ShizukuBridgeUserService extends Binder {
                 var frame = error.getStackTrace()[i];
                 frames.append(" at ").append(frame.getClassName()).append('.').append(frame.getMethodName());
             }
-            Log.w(TAG, "shizuku_sms_failed stage=" + stage + " type=" + error.getClass().getSimpleName() + frames);
+            if (!HostPreferences.PRIVATE) Log.w(TAG, "shizuku_sms_failed stage=" + stage + " type=" + error.getClass().getSimpleName() + frames);
             return "error:" + ("send".equals(stage) ? "send_unknown:" : "prepare:") + error.getClass().getSimpleName();
         } finally {
             Binder.restoreCallingIdentity(identity);
@@ -274,7 +279,7 @@ public final class ShizukuBridgeUserService extends Binder {
                 return rows.toString();
             });
         } catch (Exception error) {
-            Log.w(TAG, "shizuku_sms_inbox_failed type=" + error.getClass().getSimpleName());
+            if (!HostPreferences.PRIVATE) Log.w(TAG, "shizuku_sms_inbox_failed type=" + error.getClass().getSimpleName());
             return "error:" + error.getClass().getSimpleName();
         }
     }
@@ -293,6 +298,11 @@ public final class ShizukuBridgeUserService extends Binder {
         synchronized (lock) {
             if (!standalonePCM || shuttingDown || handsfree == null || bridgeProcess == null
                     || !bridgeProcess.isAlive() || bridgeOwnership == null) return "";
+            if (HostProfile.PERSONAL && port < 0) {
+                byte[] key = handsfree.audioKey(-port);
+                try { return java.util.Base64.getEncoder().encodeToString(key); }
+                finally { java.util.Arrays.fill(key, (byte)0); }
+            }
             return java.util.Base64.getEncoder().encodeToString(
                     handsfree.issue(port, android.os.SystemClock.elapsedRealtime()));
         }
@@ -336,6 +346,7 @@ public final class ShizukuBridgeUserService extends Binder {
             builder.environment().put("CLASSPATH", sourceApk);
             handsfree = null;
             if (standalonePCM) builder.environment().put("AIRSIM_PRIVATE_STDIN", "1");
+            if (HostProfile.PERSONAL) builder.environment().put("AIRSIM_PRIVATE_AUDIO", "1");
             bridgeProcess = builder.start();
             if (standalonePCM) {
                 byte[] key = new byte[com.airsim.bridge.HandsfreePermit.KEY_SIZE];
@@ -362,7 +373,7 @@ public final class ShizukuBridgeUserService extends Binder {
     private void stopStaleAudioBridges() throws IOException {
         List<Integer> stalePids = findStaleAudioBridgePids();
         for (int pid : stalePids) {
-            Log.w(TAG, "stopping stale PCM bridge pid=" + pid);
+            if (!HostPreferences.PRIVATE) Log.w(TAG, "stopping stale PCM bridge pid=" + pid);
             Process.killProcess(pid);
         }
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
@@ -416,10 +427,10 @@ public final class ShizukuBridgeUserService extends Binder {
                 synchronized (lock) {
                     if (bridgeProcess == launched) pcmEvidence.observe(line);
                 }
-                Log.i("AirSIMPCM", line);
+                if (!HostPreferences.PRIVATE) Log.i("AirSIMPCM", line);
             }
         } catch (IOException error) {
-            Log.w(TAG, "PCM log stream ended", error);
+            Log.w(TAG, "PCM log stream ended", HostPreferences.PRIVATE ? null : error);
         }
         int exit = -1;
         try { exit = launched.waitFor(); }
@@ -435,7 +446,7 @@ public final class ShizukuBridgeUserService extends Binder {
                 Thread.sleep(1_000);
                 ensureBridgeStarted();
             } catch (Throwable error) {
-                Log.e(TAG, "PCM bridge restart failed", error);
+                Log.e(TAG, "PCM bridge restart failed", HostPreferences.PRIVATE ? null : error);
             }
         }
     }
@@ -578,7 +589,7 @@ public final class ShizukuBridgeUserService extends Binder {
             } catch (Exception error) {
                 // Bounded operations cannot interrupt a late OEM write. Keep the original
                 // snapshot and executor alive so the next tick restores AFTER that write.
-                Log.w(TAG, "experimental isolation restoration pending", error);
+                Log.w(TAG, "experimental isolation restoration pending", HostPreferences.PRIVATE ? null : error);
                 deferAudioRecovery();
             }
         }
@@ -811,7 +822,7 @@ public final class ShizukuBridgeUserService extends Binder {
             synchronized (lock) {
                 if (bridgeOwnership != null) {
                     try { bridgeOwnership.close(); }
-                    catch (IOException error) { Log.w(TAG, "PCM ownership close failed", error); }
+                    catch (IOException error) { Log.w(TAG, "PCM ownership close failed", HostPreferences.PRIVATE ? null : error); }
                     bridgeOwnership = null;
                 }
             }
@@ -819,7 +830,7 @@ public final class ShizukuBridgeUserService extends Binder {
             audioRecovery.shutdown();
             shutdownComplete.countDown();
         } catch (Exception error) {
-            Log.w(TAG, "audio restore pending; retaining recovery worker and snapshot", error);
+            Log.w(TAG, "audio restore pending; retaining recovery worker and snapshot", HostPreferences.PRIVATE ? null : error);
             deferAudioRecovery();
             scheduleAudioRecovery();
         }
@@ -835,7 +846,7 @@ public final class ShizukuBridgeUserService extends Binder {
     }
 
     private static String safeMessage(Throwable error) {
-        String message = error.getMessage();
+        String message = HostPreferences.PRIVATE ? null : error.getMessage();
         return error.getClass().getSimpleName() + (message == null ? "" : ": " + message);
     }
 }

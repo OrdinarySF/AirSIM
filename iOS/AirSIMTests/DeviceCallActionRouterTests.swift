@@ -1,4 +1,5 @@
 import XCTest
+import CryptoKit
 @testable import AirSIM
 
 @MainActor
@@ -913,13 +914,197 @@ private final class DeviceBackendProbe: DeviceCallBackend {
     func dtmf(_ digits: String, callID: String, generation: UInt64?) async throws { commands.append("dtmf:\(callID):\(digits)") }
 }
 
+/// In-memory transport. The real session still processes ASV1 challenges on its media queue.
+private final class AnswerSocket: CloudMediaSocket, @unchecked Sendable {
+    typealias Message = URLSessionWebSocketTask.Message
+    private let lock = NSLock()
+    private var receiver: (@Sendable (Result<Message, Error>) -> Void)?
+    private var sent: [CloudCallControlEnvelope] = []
+    var cloud: CloudBox?
+    var callUUID = ""
+    private var sequence = 0
+    private var closed = false
+    private var delayedPing: (@Sendable (Error?) -> Void)?
+    private let holdPing: Bool
+    let ping = XCTestExpectation(description: "ping in flight")
+    let hello = XCTestExpectation(description: "hello sent")
+    init(holdPing: Bool = false) { self.holdPing = holdPing }
+    var proofCount: Int { lock.withLock { sent.filter { $0.action == "answer" }.count } }
+    var cancelled: Bool { lock.withLock { closed } }
+
+    func resume() {}
+    func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+        lock.withLock { closed = true }
+    }
+    func sendPing(pongReceiveHandler: @escaping @Sendable (Error?) -> Void) {
+        if holdPing { lock.withLock { delayedPing = pongReceiveHandler } }
+        else { pongReceiveHandler(nil) }
+        ping.fulfill()
+    }
+    func finishPing() {
+        let completion = lock.withLock { defer { delayedPing = nil }; return delayedPing }
+        completion?(nil)
+    }
+    func receive(completionHandler: @escaping @Sendable (Result<Message, Error>) -> Void) {
+        lock.withLock { receiver = completionHandler }
+    }
+    func send(_ message: Message, completionHandler: @escaping @Sendable (Error?) -> Void) {
+        if case .string(let text) = message,
+           let wire = try? JSONDecoder().decode([String:String].self, from: Data(text.utf8)),
+           let box = wire["box"], let value = try? cloud?.open("control", callUUID, box, age: 20),
+           let plain = try? JSONSerialization.data(withJSONObject: value),
+           let control = try? JSONDecoder().decode(CloudCallControlEnvelope.self, from: plain) {
+            XCTAssertEqual(wire.count, 1)
+            lock.withLock { sent.append(control) }
+            if control.action == "voice_hello" { hello.fulfill() }
+        }
+        completionHandler(nil)
+    }
+
+    func deliver(_ result: Result<Message, Error>) {
+        lock.withLock { receiver }?(result)
+    }
+
+    // Sign a synthetic incoming challenge for the actual nonce emitted by the client.
+    func reply(_ status: String, root: SymmetricKey) throws -> Message {
+        let client = try XCTUnwrap(lock.withLock { sent.first })
+        let server = Data(repeating: 7, count: 32)
+        var data = Data("AirSIMVoice/v1".utf8)
+        for value in ["phone", "A", client.callID, client.callUUID] {
+            data += Data([0, 0, 0, UInt8(value.utf8.count)]) + Data(value.utf8)
+        }
+        data += withUnsafeBytes(of: client.generation.bigEndian) { Data($0) }
+        data += Data([0, 0, 0, 8]) + Data("incoming".utf8)
+        data += try Data(voiceValue: client.voiceI) + server
+        let label = ["answer_ok": "K", "active": "T"][status] ?? "A"
+        let mac = HMAC<SHA256>.authenticationCode(for: Data(label.utf8) + data, using: root)
+        sequence += 1
+        let body: [String: Any] = ["sequence":sequence, "client":try XCTUnwrap(client.voiceI),
+            "status": status, "call_id": client.callID,
+            "call_uuid": client.callUUID, "generation": client.generation,
+            "voice_i": try XCTUnwrap(client.voiceI), "voice_a": server.voiceEncoded,
+            "voice_mac": Data(mac).voiceEncoded]
+        let box = try XCTUnwrap(cloud).seal("signal",client.callUUID,body)
+        return .string(String(decoding: try JSONSerialization.data(withJSONObject: ["box":box]), as: UTF8.self))
+    }
+}
+
 @MainActor
 final class CloudAnswerProgressIntegrationTests: XCTestCase {
+    private var sockets = [AnswerSocket]()
     private func incoming(uuid: UUID = UUID(), generation: UInt64 = 1, agent: String = "A") throws -> IncomingVoIPCall {
-        try IncomingVoIPCall(userInfo: ["event": "incoming_call", "call_id": "call-a",
+        sockets.forEach { $0.callUUID = uuid.uuidString.lowercased() }
+        return try IncomingVoIPCall(userInfo: ["event": "incoming_call", "call_id": "call-a",
             "call_uuid": uuid.uuidString, "agent_id": agent, "generation": generation,
             "number": "13800138000", "call_secret": String(repeating: "x", count: 32),
             "media_url": "wss://relay.example/v1/calls/\(uuid.uuidString.lowercased())/connect"])
+    }
+
+    private func makeSession(_ first: AnswerSocket, next: AnswerSocket? = nil) -> (IPhoneCloudCallSession, SymmetricKey) {
+        let root = SymmetricKey(size: .bits256)
+        var binding = VoiceBinding(deviceID: "phone", agentID: "A", relay: "https://relay.example", root: root)
+        binding.verified = true
+        sockets = [first,next].compactMap { $0 }
+        sockets.forEach { $0.cloud = try? binding.cloud() }
+        let session = IPhoneCloudCallSession(binding: { _ in binding }, credential: {
+            .init(relayURL:"https://relay.example", deviceID:"phone", deviceSecret:"fixture")
+        }, socket: { request in
+            XCTAssertEqual(request.url?.query, "role=iphone")
+            XCTAssertFalse(request.value(forHTTPHeaderField: "Authorization")?.contains(String(repeating: "x", count: 32)) ?? true)
+            return first.cancelled ? (next ?? first) : first
+        })
+        return (session, root)
+    }
+
+    func testFailureHoldRevokesVoiceProofBeforeCleanup() async throws {
+        let socket = AnswerSocket()
+        let (session, root) = makeSession(socket)
+        defer { session.stop() }
+        let call = try incoming()
+        try await session.answer(call)
+        await fulfillment(of: [socket.hello], timeout: 1)
+        let challenge = try socket.reply("voice_challenge", root: root)
+        socket.deliver(.success(challenge))
+        XCTAssertTrue(session.isPrepared) // Drain the media queue.
+        XCTAssertEqual(socket.proofCount, 1)
+
+        session.answerProgress.apply(.control(status: "answer_unavailable", role: nil), for: call)
+        XCTAssertEqual(session.answerProgress.progress?.failure, .androidNoAudio(callAnswered: false))
+        socket.deliver(.success(challenge))
+        XCTAssertFalse(session.isPrepared)
+        XCTAssertTrue(socket.cancelled)
+        XCTAssertEqual(socket.proofCount, 1, "A duplicate challenge during the two-second failure hold must not answer again")
+        socket.deliver(.failure(URLError(.networkConnectionLost)))
+        _ = session.isPrepared
+        await Task.yield()
+        XCTAssertFalse(session.isRecovering)
+    }
+
+    func testRefusalOnWireClosesBeforeNextChallengeEvenWhenMainActorIsBusy() async throws {
+        let socket = AnswerSocket()
+        let (session, root) = makeSession(socket)
+        defer { session.stop() }
+        let refusal = expectation(description: "failure retained for presentation")
+        session.onAnswerProgress = { if $0?.failure != nil { refusal.fulfill() } }
+        let call = try incoming()
+        try await session.answer(call)
+        await fulfillment(of: [socket.hello], timeout: 1)
+        let challenge = try socket.reply("voice_challenge", root: root)
+        socket.deliver(.success(challenge))
+        XCTAssertTrue(session.isPrepared)
+        socket.deliver(.success(try socket.reply("answer_unavailable", root: root)))
+        XCTAssertFalse(session.isPrepared)
+        socket.deliver(.success(challenge))
+        socket.deliver(.success(try socket.reply("answer_ok", root: root)))
+        socket.deliver(.success(try socket.reply("active", root: root)))
+        await fulfillment(of: [refusal], timeout: 1)
+        try await session.answer(call)
+        XCTAssertFalse(session.isPrepared)
+        XCTAssertFalse(session.hasActiveCall)
+        XCTAssertEqual(socket.proofCount, 1)
+    }
+
+    func testTimeoutDuringPingCannotRebuildOrTearDownSameUUIDReplacement() async throws {
+        let old = AnswerSocket(holdPing: true), next = AnswerSocket()
+        let (session, root) = makeSession(old, next: next)
+        defer { session.stop() }
+        let call = try incoming()
+        let initial = Task { try await session.answer(call) }
+        await fulfillment(of: [old.ping], timeout: 1)
+        session.answerProgress.tick(at: Date().addingTimeInterval(20))
+        XCTAssertTrue(old.cancelled)
+        try await session.answer(incoming(uuid: call.uuid, generation: 2))
+        await fulfillment(of: [next.hello], timeout: 1)
+        old.finishPing()
+        try await initial.value
+        old.deliver(.failure(URLError(.networkConnectionLost)))
+        next.deliver(.success(try next.reply("voice_challenge", root: root)))
+        XCTAssertTrue(session.isPrepared)
+        XCTAssertFalse(session.isRecovering)
+        XCTAssertEqual(next.proofCount, 1)
+        XCTAssertEqual(session.call?.generation, 2)
+        XCTAssertNil(session.answerProgress.progress?.failure)
+    }
+
+    func testAuthenticatedSessionCanStillReconnectAndProveAgain() async throws {
+        let first = AnswerSocket(), next = AnswerSocket()
+        let (session, root) = makeSession(first, next: next)
+        defer { session.stop() }
+        let connected = expectation(description: "signed active")
+        session.onLifecycleEvent = { if $0.state == .active { connected.fulfill() } }
+        try await session.answer(incoming())
+        await fulfillment(of: [first.hello], timeout: 1)
+        for status in ["voice_challenge", "answer_ok", "active"] {
+            first.deliver(.success(try first.reply(status, root: root)))
+            XCTAssertTrue(session.isPrepared)
+        }
+        await fulfillment(of: [connected], timeout: 1)
+        first.deliver(.failure(URLError(.networkConnectionLost)))
+        await fulfillment(of: [next.hello], timeout: 2)
+        next.deliver(.success(try next.reply("voice_challenge", root: root)))
+        XCTAssertTrue(session.isPrepared)
+        XCTAssertEqual(first.proofCount, 1)
+        XCTAssertEqual(next.proofCount, 1)
     }
 
     func testHTTPFailureThenWebSocketAnswerWaitsForRealPlayback() throws {

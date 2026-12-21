@@ -3,7 +3,9 @@ import SwiftUI
 struct SamsungPairingView: View {
     /// This toggle only controls whether Relay/APNs registration is written.
     /// It never changes the media connection mode.
-    static var defaultLocalPairingOnly: Bool { !CloudSignalingPreference.isEnabled() }
+    @MainActor static var defaultLocalPairingOnly: Bool {
+        !CloudSignalingPreference.isEnabled() || VoIPPushController.shared.configuredRelayURL().isEmpty
+    }
     @EnvironmentObject private var model: AppModel
     @Environment(\.scenePhase) private var scenePhase
     @State private var localPairingOnly = SamsungPairingView.defaultLocalPairingOnly
@@ -43,7 +45,7 @@ struct SamsungPairingView: View {
                 .onChange(of: localPairingOnly) { _ in resultAgentID = nil; message = "" }
                 .accessibilityIdentifier("localPairingOnly")
                 Text(localPairingOnly
-                     ? "本次配对只写入 VoWLAN 密钥，不写入 Relay/APNs。不会改变当前通话媒体模式。"
+                     ? "仅配置 VoWLAN，不写入 Relay/APNs。自用版安卓将移除云端语音指纹，恢复时须重新云端配对。"
                      : "本次配对额外写入 Relay/APNs；仅用于通知，不会改变当前通话媒体模式。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
@@ -98,7 +100,7 @@ struct SamsungPairingView: View {
                     Button("连接并加密配对", systemImage: "lock.shield") {
                         pairingTask = Task { await pairManually() }
                     }
-                    .disabled(callBusy || code.count != 6 || host.isEmpty || port.isEmpty || pairingServiceID != nil)
+                    .disabled(callBusy || !PersonalPairing.valid(code) || host.isEmpty || port.isEmpty || pairingServiceID != nil)
                     if pairingServiceID != nil { ProgressView("正在连接与认证…") }
                 } header: { Text(usesTLS ? "公网域名配对（试验性 · HTTPS）" : "手动地址配对") } footer: {
                     if usesTLS {
@@ -126,7 +128,7 @@ struct SamsungPairingView: View {
                             pairingTask = Task { await pair(service) }
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(callBusy || code.count != 6 || pairingServiceID != nil)
+                        .disabled(callBusy || !PersonalPairing.valid(code) || pairingServiceID != nil)
                     }
                     .padding(.vertical, 4)
                 }
@@ -134,7 +136,7 @@ struct SamsungPairingView: View {
                     browser.restart()
                 }
                 .disabled(pairingServiceID != nil)
-                Text("请在安卓打开一次性配对窗口，并允许 iPhone 的本地网络访问。回到 App 或切回自动发现时会重新扫描；路由器隔离或不支持广播的 VPN 可使用手动地址。")
+                Text("请先更新两端，在安卓打开一次性配对窗口，并允许 iPhone 的本地网络访问。回到 App 或切回自动发现时会重新扫描；路由器隔离或不支持广播的 VPN 可使用手动地址。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
               }
@@ -151,6 +153,7 @@ struct SamsungPairingView: View {
                         LabeledContent("云端短信加密", value: "等待身份验证")
                     } else {
                         DeviceSMSKeyStatus(agentID: id)
+                        VoiceVerificationView(agentID: id)
                     }
                     LabeledContent("通话网关", value: saved && model.localDevices.api(for: id) != nil
                         ? "已验证在线" : "尚未验证连接")
@@ -191,11 +194,12 @@ struct SamsungPairingView: View {
     }
 
     private var codeField: some View {
-        TextField("安卓显示的 6 位验证码", text: $code)
-            .keyboardType(.numberPad)
-            .textContentType(.oneTimeCode)
+        SecureField("安卓显示的 26 位配对码", text: $code)
+            .keyboardType(.asciiCapable)
+            .textInputAutocapitalization(.characters)
+            .autocorrectionDisabled()
             .onChange(of: code) { value in
-                code = String(value.filter { $0.isASCII && $0.isNumber }.prefix(6))
+                code = String(value.uppercased().filter { PersonalPairing.alphabet.contains($0) }.prefix(26))
             }
     }
 
@@ -230,7 +234,7 @@ struct SamsungPairingView: View {
         pairingServiceID = id
         resultAgentID = nil
         message = "正在验证安卓设备…"
-        defer { pairingServiceID = nil }
+        defer { pairingServiceID = nil; code = "" }
         do {
             message = try await VoIPPushController.shared.performAndroidPairing(
                 localOnly: localPairingOnly
@@ -269,6 +273,52 @@ struct SamsungPairingView: View {
     }
 }
 
+struct VoiceVerificationView: View {
+    let agentID: String
+    @State private var fingerprint = ""
+    @State private var verified = false
+    @State private var errorMessage = ""
+    @State private var confirming = false
+
+    var body: some View {
+        Group {
+            LabeledContent("云端语音", value: verified ? "本机已核对指纹" : "未验证，已停用")
+            if !fingerprint.isEmpty {
+                Text(fingerprint).font(.body.monospaced()).fixedSize(horizontal: false, vertical: true)
+                if !verified {
+                    Text("请当面逐组对比安卓上的语音指纹。全部一致后，在两台设备上分别确认。不同请停止并重新配对。")
+                        .font(.footnote)
+                    Button("核对语音指纹") { confirming = true }
+                }
+            }
+            if !errorMessage.isEmpty { Text(errorMessage).font(.footnote).foregroundStyle(.orange) }
+        }
+        .onAppear { reload() }
+        .alert("两台设备的全部 8 组指纹一致？", isPresented: $confirming) {
+            Button("一致，信任此设备") {
+                do {
+                    try VoiceKeyStore.confirm(agentID, fingerprint: fingerprint)
+                    reload()
+                } catch { reload(); errorMessage = error.localizedDescription }
+            }
+            Button("取消", role: .cancel) {}
+        } message: { Text(fingerprint) }
+    }
+
+    private func reload() {
+        do {
+            let binding = try VoiceKeyStore.current(agentID)
+            fingerprint = binding.fingerprint
+            verified = binding.verified
+            errorMessage = ""
+        } catch {
+            fingerprint = ""
+            verified = false
+            errorMessage = error.localizedDescription
+        }
+    }
+}
+
 /// Read only the current device's key, independently of gateway discovery or
 /// the previous keys retained for delayed notifications.
 struct DeviceSMSKeyStatus: View {
@@ -285,7 +335,7 @@ struct DeviceSMSKeyStatus: View {
 
     nonisolated static func status(agentID: String,
         store: any E2EKeyStoring = KeychainE2EKeyStore.shared,
-        expectedDeviceID: String? = UserDefaults.standard.string(forKey: "airsim.push-device-id")) -> String {
+        expectedDeviceID: String? = UserDefaults.standard.local.string(forKey: "airsim.push-device-id")) -> String {
         if PairingSMSStatus.writeFailed(agentID) { return "密钥更新失败，请重新云端配对" }
         do {
             guard let key = try store.record(agentID: agentID) else { return "未配置" }
@@ -417,7 +467,7 @@ struct RemoteDirectGuideView: View {
                             .textSelection(.enabled)
                             .fixedSize(horizontal: false, vertical: true)
                         Button {
-                            UIPasteboard.general.string = gatewayExample
+                            PersonalClipboard.copy(gatewayExample)
                             copied = true
                         } label: {
                             Label(copied ? "已复制示例" : "复制配置示例",
@@ -434,7 +484,7 @@ struct RemoteDirectGuideView: View {
 
                 Section(firstPairing ? "3 · 在 iPhone 加密配对" : "3 · 验证并保存域名") {
                     Text(firstPairing
-                        ? "返回配对页，选择“公网域名”，填写域名、HTTPS 配对端口、HTTPS 控制端口、TLS 音频端口和安卓六位验证码，再点击“连接并加密配对”。"
+                        ? "返回配对页，选择“公网域名”，填写域名、HTTPS 配对端口、HTTPS 控制端口、TLS 音频端口和安卓 26 位配对码，再点击“连接并加密配对”。"
                         : "返回“自建域名直连”，选择已配对安卓并打开启用开关，填写域名、HTTPS 控制端口与 TLS 音频端口，点击“验证并保存”。")
                     Label("域名填写 phone.example.com", systemImage: "text.cursor")
                     Text("不带 https://、路径或端口。只有证书和该安卓设备的身份验证通过，域名路由才会保存。")

@@ -228,6 +228,8 @@ public final class PhoneAudioBridge {
     private static void serve(BridgeArguments arguments, long started, BridgeStats stats) {
         BridgeSessionGate gate = new BridgeSessionGate();
         HandsfreePermit permits = readPermits(arguments);
+        boolean secure = "1".equals(System.getenv("AIRSIM_PRIVATE_AUDIO"));
+        if (secure && permits == null) throw new SecurityException("audio IPC unavailable");
         int consecutiveFailures = 0;
         while (true) {
             try {
@@ -300,11 +302,18 @@ public final class PhoneAudioBridge {
             // Validate the hello before touching audio endpoints. A bare TCP
             // liveness probe (VoWLANGatewayService.portOpen) closes immediately;
             // never start AudioRecord/AudioTrack or record a session failure for it.
-            var mode = BridgeProtocol.readMode(client.getInputStream(), permits, client.getPort(), SystemClock::elapsedRealtime);
+            Socket channel = client;
+            if ("1".equals(System.getenv("AIRSIM_PRIVATE_AUDIO"))) {
+                if (permits == null) throw new SecurityException("audio IPC unavailable");
+                byte[] key = permits.audioKey(client.getPort());
+                try { channel = ProtectedSocket.local(client, key, "audio", true); }
+                finally { Arrays.fill(key, (byte)0); }
+            }
+            var mode = BridgeProtocol.readMode(channel.getInputStream(), permits, channel.getPort(), SystemClock::elapsedRealtime);
             emit(started, "handsfree", Map.of("result", "off"));
-            if (mode == BridgeProtocol.Mode.EARLY) streamEarlyAudio(client, started, stats);
-            else if (mode != BridgeProtocol.Mode.HANDSFREE || !streamHandsfree(client, started, stats))
-                streamCallAudio(client, started, stats);
+            if (mode == BridgeProtocol.Mode.EARLY) streamEarlyAudio(channel, started, stats);
+            else if (mode != BridgeProtocol.Mode.HANDSFREE || !streamHandsfree(channel, started, stats))
+                streamCallAudio(channel, started, stats);
         } catch (BridgeProtocol.ProbeClosed closed) {
             probe = true;
         } catch (Throwable error) {

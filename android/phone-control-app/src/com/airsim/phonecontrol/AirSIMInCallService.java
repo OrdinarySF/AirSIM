@@ -53,7 +53,7 @@ public final class AirSIMInCallService extends InCallService {
         };
         callbacks.put(call, callback);
         call.registerCallback(callback);
-        AgentWatchdogService.start(this);
+        HostProfile.start(this);
         emit(call, call.getState());
         if ("incoming".equals(direction(call)) && call.getState() == Call.STATE_RINGING) {
             showFullScreenIncoming(callId);
@@ -212,7 +212,7 @@ public final class AirSIMInCallService extends InCallService {
 
     private void emit(String callId, String direction, String state, String number, int slotIndex,
                       boolean missed) {
-        com.airsim.phonecontrol.voble.VoBLEGatewayService.publishCallState(
+        HostProfile.call(
                 this, callId, direction, state, number);
         String eventId = Long.toString(System.currentTimeMillis()) + "-" + events.incrementAndGet();
         String json = WireJson.callEvent(eventId, callId, direction, state, number, AppConfig.mode(this),

@@ -13,7 +13,7 @@ enum SystemCommunicationURL {
         if let action = AirSIMLiveActivityActionURL.parse(url) {
             return .liveActivity(action.action, callID: action.callID)
         }
-        guard let scheme = url.scheme?.lowercased(), scheme == "tel" || scheme == "im" else {
+        guard let scheme = url.scheme?.lowercased(), ["tel", "im", "airsim-personal-im"].contains(scheme) else {
             return nil
         }
         let prefixLength = scheme.count + 1
@@ -102,44 +102,16 @@ enum SystemCallingIntent {
     }
 }
 
-enum PhoneTab: String, CaseIterable, Identifiable {
-    case dial = "拨号"
-    case recents = "最近通话"
-    case messages = "短信"
-    case contacts = "通讯录"
-    case settings = "设置"
+enum PhoneTab: String, CaseIterable {
+    case phone = "电话", messages = "短信", settings = "设备"
 
-    var id: String { rawValue }
-
-    var icon: String {
-        switch self {
-        case .dial: return "phone"
-        case .recents: return "clock"
-        case .messages: return "bubble.left.and.bubble.right"
-        case .contacts: return "person.crop.rectangle"
-        case .settings: return "slider.horizontal.3"
-        }
-    }
-
-    // Reuse immutable symbol images when connection updates invalidate RootView.
-    // Keep titles and native hit targets independent of artwork size.
-    private static let tabImages: [PhoneTab: UIImage] = Dictionary(uniqueKeysWithValues:
-        allCases.map { tab in
-            (tab, UIImage(systemName: tab.icon, withConfiguration:
-                UIImage.SymbolConfiguration(pointSize: 20.57, weight: .regular, scale: .small)) ?? UIImage())
-        })
-
-    var tabImage: UIImage { Self.tabImages[self] ?? UIImage() }
-
-    var tabTitle: String {
-        switch self {
-        case .recents: return "最近"
-        case .contacts: return "联系人"
-        default: return rawValue
-        }
+    static func restoring(_ value: String) -> Self {
+        if value == "设置" { return .settings }
+        return Self(rawValue: value) ?? .phone
     }
 }
 
+private enum PhonePage { case recents, keypad, contacts }
 
 /// Browsing the app is a presentation choice, independent of call/media ownership.
 /// Keep it scoped to one session so a later incoming call cannot inherit it.
@@ -178,8 +150,6 @@ extension EnvironmentValues {
     }
 }
 
-/// 五个主要目的地使用系统 TabView；iOS 26 原生标签栏负责 Liquid Glass、
-/// 长按放大与选中态交互，避免分页手势和自绘按钮争抢横向滑动。
 struct RootView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @EnvironmentObject private var model: AppModel
@@ -188,12 +158,16 @@ struct RootView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var appUpdatePresentation: AppUpdatePresentation?
-    @AppStorage("airsim.selected-tab") private var selectedTabRawValue = PhoneTab.dial.rawValue
-    @State private var callbackSIMRequest: CallbackSIMDialRequest?
+    @AppStorage("airsim.selected-tab") private var selectedTabRawValue = PhoneTab.phone.rawValue
+    @State private var phonePage: PhonePage = .recents
+    @State private var voiceLine: RecentCallDialTarget?
+    @State private var needsLineChoice = false
+    @Environment(\.dynamicTypeSize) private var dynamicType
     @State private var dialRequestInFlight = false
     @State private var pendingSMSRecipient: String?
     @State private var messageListState = SMSConversationListState()
     @State private var conversationSender: String?
+    @State private var replyDraft = SMSReplyDraft()
     @State private var showingConversation = false
     @State private var smsReturnMotion = SMSReturnMotion()
     @State private var callBrowsing = CallBrowsingState()
@@ -238,10 +212,6 @@ struct RootView: View {
             }
         }
         .background(PhoneBackdrop())
-        .modifier(CallbackSIMDialChoice(request: $callbackSIMRequest, choose: confirmCallbackSIM))
-        .onChange(of: model.callLifecycleSnapshot.state.representsCall) { inCall in
-            if inCall { callbackSIMRequest = nil }
-        }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: model.inAppPresentedCall?.id)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: callOverlayVisible)
         .onChange(of: callSessionID) { callBrowsing.reconcile(sessionID: $0) }
@@ -287,25 +257,11 @@ struct RootView: View {
         .task(id: scenePhase) {
             guard scenePhase == .active else { return }
             presentAppUpdateIfIdle()
-            if firstConnectionComplete && appUpdateCallIdle {
-                _ = await appUpdates.check(manual: false)
-                if appUpdateCallIdle { await appUpdates.checkAndroid(manual: false) }
-                presentAppUpdateIfIdle()
-            }
         }
         .onChange(of: appUpdates.needsNotes) { _ in presentAppUpdateIfIdle() }
         .onChange(of: appUpdates.pendingUpdate) { _ in presentAppUpdateIfIdle() }
         .onChange(of: appUpdates.pendingAndroidRelease) { _ in presentAppUpdateIfIdle() }
         .onChange(of: selectedTabRawValue) { _ in presentAppUpdateIfIdle() }
-        .onChange(of: firstConnectionComplete) { complete in
-            if complete && scenePhase == .active && appUpdateCallIdle {
-                Task {
-                    _ = await appUpdates.check(manual: false)
-                    if appUpdateCallIdle { await appUpdates.checkAndroid(manual: false) }
-                    presentAppUpdateIfIdle()
-                }
-            }
-        }
         .onChange(of: model.inAppPresentedCall?.id) { _ in handleAppUpdateCallChange() }
         .onChange(of: model.activeCall?.id) { _ in handleAppUpdateCallChange() }
         .onChange(of: model.remoteCall?.id) { _ in handleAppUpdateCallChange() }
@@ -337,10 +293,10 @@ struct RootView: View {
             let info = OtherAndroidCallPresentationRequest.consume() ?? notification.userInfo ?? [:]
             _ = model.openOtherDeviceCallNotification(info)
         }
-        .alert(L10n.t(model.errorMessage?.hasPrefix("短信") == true ? "短信提示" : "错误"), isPresented: errorBinding) {
-            Button(L10n.t("确定")) { model.errorMessage = nil }
+        .alert(L10n.t(selectedTab == .messages ? "短信提示" : "错误"), isPresented: errorBinding) {
+            Button(L10n.t("确定"), role: .cancel) {}
         } message: {
-            Text(model.errorMessage ?? "")
+            Text(L10n.t(model.errorMessage ?? ""))
         }
     }
 
@@ -351,45 +307,41 @@ struct RootView: View {
 
     private var phoneTabs: some View {
         TabView(selection: selectedTabBinding) {
-            DialPadView()
-                .tag(PhoneTab.dial)
-                .tabItem { Label { Text(L10n.t(PhoneTab.dial.tabTitle)) } icon: {
-                    Image(uiImage: PhoneTab.dial.tabImage)
-                }.environment(\.symbolVariants, .none) }
-
-
-            RecentsView(onCall: dialRecentCall, onMessage: composeMessage)
-                .tag(PhoneTab.recents)
-                .tabItem { Label { Text(L10n.t(PhoneTab.recents.tabTitle)) } icon: {
-                    Image(uiImage: PhoneTab.recents.tabImage)
-                }.environment(\.symbolVariants, .none) }
-
+            phone
+                .tabItem { Label(L10n.t("电话"), systemImage: "phone.fill") }
+                .tag(PhoneTab.phone)
                 .badge(AirSIMWidgetSnapshot.badgeText(model.unseenMissedCallIDs.count))
-
             messagesTab
+                .tabItem { Label(L10n.t("短信"), systemImage: "message.fill") }
                 .tag(PhoneTab.messages)
-                .tabItem { Label { Text(L10n.t(PhoneTab.messages.tabTitle)) } icon: {
-                    Image(uiImage: PhoneTab.messages.tabImage)
-                }.environment(\.symbolVariants, .none) }
-
                 .badge(AirSIMWidgetSnapshot.badgeText(model.unreadMessageIDs.count))
-
-            ContactsView(onCall: dial, onMessage: composeMessage)
-                .tag(PhoneTab.contacts)
-                .tabItem { Label { Text(L10n.t(PhoneTab.contacts.tabTitle)) } icon: {
-                    Image(uiImage: PhoneTab.contacts.tabImage)
-                }.environment(\.symbolVariants, .none) }
-
-
             AirSIMSettingsView()
+                .tabItem { Label(L10n.t("设备"), systemImage: "iphone") }
                 .tag(PhoneTab.settings)
-                .tabItem { Label { Text(L10n.t(PhoneTab.settings.tabTitle)) } icon: {
-                    Image(uiImage: PhoneTab.settings.tabImage)
-                }.environment(\.symbolVariants, .none) }
-
         }
         .phoneTabBarAlwaysExpanded()
         .phoneTabSelectionFeedback(selectedTabRawValue)
+    }
+
+    private var phone: some View {
+        GeometryReader { geometry in
+            let wide = PhoneWindowLayout.usesTwoColumns(geometry.size, accessibilitySize: dynamicType.isAccessibilitySize)
+            HStack(spacing: 0) {
+                if phonePage == .contacts {
+                    ContactsView(onCall: dial, onMessage: composeMessage, onClose: { phonePage = .recents })
+                } else if wide || phonePage == .recents {
+                    RecentsView(onCall: dialRecentCall, onMessage: composeMessage,
+                        onContacts: { phonePage = .contacts },
+                        onKeypad: wide ? nil : { phonePage = .keypad })
+                }
+                if wide { Divider() }
+                if wide || phonePage == .keypad {
+                    DialPadView(line: $voiceLine, needsChoice: $needsLineChoice,
+                                onClose: wide ? nil : { phonePage = .recents },
+                                onContacts: { phonePage = .contacts })
+                }
+            }
+        }
     }
 
     @ViewBuilder
@@ -399,11 +351,11 @@ struct RootView: View {
                 messagesList.navigationSplitViewColumnWidth(min: 280, ideal: 320, max: 400)
             } detail: {
                 if let sender = conversationSender, showingConversation {
-                    MessageThreadView(sender: sender, usesSystemBack: false, onBack: { showingConversation = false })
+                    MessageThreadView(sender: sender, draft: replyDraft, usesSystemBack: false, onBack: { showingConversation = false })
                         .id(sender)
                 } else {
-                    ContentUnavailableView("选择一段对话", systemImage: "message",
-                        description: Text("从左侧选择短信，或新建一条短信。"))
+                    ContentUnavailableView(L10n.t("选择一段对话"), systemImage: "message",
+                        description: Text(L10n.t("从左侧选择短信，或新建一条短信。")))
                 }
             }
             .navigationSplitViewStyle(.balanced)
@@ -413,7 +365,7 @@ struct RootView: View {
                     .background(SMSListReturnTransition(motion: smsReturnMotion))
                     .navigationDestination(isPresented: $showingConversation) {
                         if let sender = conversationSender {
-                            MessageThreadView(sender: sender, returnMotion: smsReturnMotion,
+                            MessageThreadView(sender: sender, draft: replyDraft, returnMotion: smsReturnMotion,
                                               onBack: { showingConversation = false })
                                 .id(sender)
                                 .toolbar(.hidden, for: .tabBar)
@@ -426,14 +378,22 @@ struct RootView: View {
     private var messagesList: some View {
         MessagesView(pendingRecipient: $pendingSMSRecipient, state: $messageListState,
                      openConversation: showSMSConversation)
-            .navigationBarTitleDisplayMode(.inline)
+            .navigationTitle(L10n.t("短信"))
+            .navigationBarTitleDisplayMode(.large)
             .toolbar { SMSConversationListToolbar(state: $messageListState) }
     }
 
     private var errorBinding: Binding<Bool> {
         Binding(
-            get: { model.errorMessage?.isEmpty == false },
-            set: { if !$0 { model.errorMessage = nil } }
+            get: { !messageListState.showingComposer && model.errorMessage?.isEmpty == false },
+            set: { presented in
+                guard !presented, let dismissed = model.errorMessage else { return }
+                // SwiftUI writes the presentation binding during its update.
+                // Defer publication and preserve errors that arrive meanwhile.
+                Task { @MainActor in
+                    if model.errorMessage == dismissed { model.errorMessage = nil }
+                }
+            }
         )
     }
 
@@ -443,10 +403,10 @@ struct RootView: View {
               model.errorMessage == nil else { return }
         if appUpdates.needsNotes {
             appUpdatePresentation = .notes
-        } else if firstConnectionComplete && selectedTabRawValue == PhoneTab.dial.rawValue,
+        } else if firstConnectionComplete && selectedTabRawValue == PhoneTab.phone.rawValue,
                   let candidate = appUpdates.pendingUpdate {
             appUpdatePresentation = .result(.init(message: "发现应用新版本", candidate: candidate))
-        } else if firstConnectionComplete && selectedTabRawValue == PhoneTab.dial.rawValue,
+        } else if firstConnectionComplete && selectedTabRawValue == PhoneTab.phone.rawValue,
                   let candidate = appUpdates.pendingAndroidRelease {
             appUpdatePresentation = .android(candidate)
         }
@@ -464,7 +424,7 @@ struct RootView: View {
 
     private var selectedTabBinding: Binding<PhoneTab> {
         Binding(
-            get: { PhoneTab(rawValue: selectedTabRawValue) ?? .dial },
+            get: { PhoneTab.restoring(selectedTabRawValue) },
             set: { newTab in
                 guard newTab.rawValue != selectedTabRawValue else { return }
                 selectedTabRawValue = newTab.rawValue
@@ -473,23 +433,27 @@ struct RootView: View {
     }
 
     private var selectedTab: PhoneTab {
-        get { PhoneTab(rawValue: selectedTabRawValue) ?? .dial }
+        get { PhoneTab.restoring(selectedTabRawValue) }
         nonmutating set { selectedTabRawValue = newValue.rawValue }
     }
 
     private func dialRecentCall(_ call: CallRecord) {
         guard let number = RecentCallDialPolicy.numberToDial(call.number) else { return }
-        guard let line = model.recentCallDialTarget(for: call) else {
-            // Missing/obsolete history uses precisely the ordinary dial-pad route,
-            // including its currently selected phone and SIM, without a history alert.
-            dialUsingCurrentSIM(number)
+        guard !dialRequestInFlight, !model.callLifecycleSnapshot.state.representsCall else { return }
+        voiceLine = model.recentCallDialTarget(for: call)
+        needsLineChoice = voiceLine == nil
+        guard let line = voiceLine else {
+            model.numberInput = number
+            selectedTab = .phone
+            phonePage = .keypad
+            model.errorMessage = L10n.t("原线路不可用，请手动选择设备和 SIM 卡")
             return
         }
-        guard !dialRequestInFlight else { return }
         dialRequestInFlight = true
         showingConversation = false
         model.numberInput = number
-        selectedTab = .dial
+        selectedTab = .phone
+        phonePage = .keypad
         Task {
             defer { dialRequestInFlight = false }
             await model.dial(line: line)
@@ -497,56 +461,12 @@ struct RootView: View {
     }
 
     private func dial(_ number: String) {
-        let agentID = AndroidAgentBindingPreference.selected() ?? model.currentAndroidAgent?.id
-        if let agentID {
-            let slots = model.simSlots(for: agentID)
-            if slots.count > 1 {
-                callbackSIMRequest = .init(agentID: agentID, number: number, slots: slots)
-                return
-            }
-        }
-        dialUsingCurrentSIM(number)
-    }
-
-    private func confirmCallbackSIM(_ request: CallbackSIMDialRequest, _ slot: AndroidSIMSlot) {
-        let agentID = request.usesOriginalDevice ? request.agentID
-            : (AndroidAgentBindingPreference.selected() ?? model.currentAndroidAgent?.id)
-        guard request.permits(agentID: agentID, liveSlots: agentID.map { model.simSlots(for: $0) } ?? [],
-                              slotID: slot.id, callInProgress: model.callLifecycleSnapshot.state.representsCall || model.pendingOutgoingCall != nil) else {
-            callbackSIMRequest = nil
-            model.errorMessage = "设备或 SIM 卡已变化，请重新选择后拨号"
-            return
-        }
-        callbackSIMRequest = nil
-        if request.usesOriginalDevice {
-            guard PairedAndroidDeviceStore.permits(request.agentID),
-                  model.pairedDeviceRecords.contains(where: { $0.id == request.agentID }) else {
-                model.errorMessage = RecentCallDialError.missingDevice.localizedDescription
-                return
-            }
-            showingConversation = false
-            model.numberInput = request.number
-            selectedTab = .dial
-            let line = RecentCallDialTarget(agentID: request.agentID, simAccount: slot.id, slotIndex: slot.slotIndex)
-            Task { await model.dial(line: line) }
-        } else {
-            model.selectSIMSlot(slot.id, for: request.agentID)
-            dialUsingCurrentSIM(request.number)
-        }
-    }
-
-    private func dialUsingCurrentSIM(_ number: String) {
-        guard !dialRequestInFlight else { return }
-        // Claim the submission before scheduling the task, so another system
-        // callback cannot overwrite numberInput before AppModel snapshots it.
-        dialRequestInFlight = true
+        // Contact and system handoffs have no historical line. Show the
+        // prefilled keypad so the user can confirm the phone and SIM.
         showingConversation = false
         model.numberInput = number
-        selectedTab = .dial
-        Task {
-            defer { dialRequestInFlight = false }
-            await model.dial()
-        }
+        selectedTab = .phone
+        phonePage = .keypad
     }
 
     private func composeMessage(_ number: String) {
@@ -577,6 +497,7 @@ struct RootView: View {
 
     private func showSMSConversation(_ sender: String) {
         if selectedTab != .messages { selectedTab = .messages }
+        if conversationSender != sender { replyDraft = SMSReplyDraft() }
         conversationSender = sender
         showingConversation = true
     }
@@ -593,10 +514,10 @@ struct RootView: View {
             }
             switch target.destination {
             case .status: selectedTab = .settings
-            case .dial: selectedTab = .dial
+            case .dial: selectedTab = .phone; phonePage = .keypad
             case .messages: openMessagesDuringCall()
-            case .contacts: selectedTab = .contacts
-            case .recents: selectedTab = .recents
+            case .contacts: selectedTab = .phone; phonePage = .contacts
+            case .recents: selectedTab = .phone; phonePage = .recents
             }
             return
         }
@@ -623,9 +544,8 @@ struct RootView: View {
     }
 
     private func handleSystemCallNumber(_ number: String?) {
-        // Handoff must not replace a call, an in-flight request, or an open SIM
-        // choice. AppModel and CallKit retain their existing submission guards.
-        guard !dialRequestInFlight, callbackSIMRequest == nil,
+        // Never let handoff replace an active call or pending request.
+        guard !dialRequestInFlight,
               model.pendingOutgoingCall == nil,
               !model.callLifecycleSnapshot.state.representsCall,
               !CallKitController.shared.managesCurrentCall,
@@ -742,27 +662,7 @@ private struct SMSListReturnTransition: UIViewControllerRepresentable {
 
 /// 浅色模式使用系统电话式纯白底；深色模式才绘制深蓝黑底部环境光。
 struct PhoneBackdrop: View {
-    @Environment(\.colorScheme) private var colorScheme
-
-    var body: some View {
-        ZStack {
-            if colorScheme == .dark {
-                Color(red: 0.008, green: 0.016, blue: 0.035)
-                LinearGradient(
-                    colors: [
-                        Color.clear,
-                        Color(red: 0.018, green: 0.075, blue: 0.16).opacity(0.72),
-                        Color(red: 0.025, green: 0.20, blue: 0.48).opacity(0.62),
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-            } else {
-                Color(uiColor: .systemGroupedBackground)
-            }
-        }
-        .ignoresSafeArea()
-    }
+    var body: some View { Color(uiColor: .systemBackground).ignoresSafeArea() }
 }
 
 /// 内容卡片使用系统分组背景，保证深浅色和主题下的可读性。
@@ -893,22 +793,5 @@ struct CallbackSIMDialRequest: Identifiable {
     func permits(agentID current: String?, liveSlots: [AndroidSIMSlot], slotID: String, callInProgress: Bool) -> Bool {
         !callInProgress && current == agentID && slots.contains { $0.id == slotID }
             && liveSlots.contains { $0.id == slotID }
-    }
-}
-
-private struct CallbackSIMDialChoice: ViewModifier {
-    @EnvironmentObject private var model: AppModel
-    @Binding var request: CallbackSIMDialRequest?
-    let choose: (CallbackSIMDialRequest, AndroidSIMSlot) -> Void
-    func body(content: Content) -> some View {
-        content.overlay {
-            Color.clear.frame(width: 1, height: 1)
-                .popover(item: $request) { captured in
-                    CompactSIMSelectionPanel(slots: captured.slots,
-                        selectedID: model.selectedSIMSlotID(for: captured.agentID), title: captured.usesOriginalDevice ? "原通话卡槽不明确，请选择回拨用卡" : "拨号用卡") { slot in
-                        choose(captured, slot)
-                    }.compactSIMPopoverPresentation()
-                }
-        }
     }
 }

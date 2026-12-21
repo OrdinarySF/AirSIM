@@ -42,7 +42,20 @@ enum AirSIMRoutePolicy {
 protocol AirSIMHTTPTransport: Sendable {
     func send(_ request: URLRequest, uploadFileURL: URL?) async throws -> WiredHTTPResponse
 }
-extension WiredHTTPTransport: AirSIMHTTPTransport {}
+struct LANHTTPTransport: AirSIMHTTPTransport {
+    let credential: VoWLANCredential
+    func send(_ request: URLRequest, uploadFileURL: URL? = nil) async throws -> WiredHTTPResponse {
+        guard uploadFileURL == nil else { throw LANError.invalidFrame }
+        let wire = WiredHTTPTransport()
+        let (status, body) = try await LANControl.send(request, root: credential.secret) { envelope in
+            let readOnly = WiredHTTPTransport.allowsInterfaceFallback(httpMethod: request.httpMethod)
+            let response = try await wire.send(envelope, readOnlyEnvelope: readOnly)
+            guard response.statusCode == 200 else { throw LANError.authentication }
+            return response.body
+        }
+        return WiredHTTPResponse(statusCode: status, body: body)
+    }
+}
 
 /// Old gateways advertise no optional-API capability. Remember a 404 for this
 /// process so polling cannot hammer an absent route; a relaunch retries after upgrade.
@@ -93,7 +106,9 @@ struct AirSIMAPI: Sendable {
             return false
         }(), "Agent 地址必须是本地 HTTP 或已配对的 TLS 网关")
         self.baseURL = baseURL
-        self.transport = transport ?? WiredHTTPTransport()
+        switch route {
+        case let .vowlan(_, credential): self.transport = transport ?? LANHTTPTransport(credential: credential)
+        }
     }
 
     /// 限制高权限控制接口只能指向环回或私有网络，避免误发到公网主机。
@@ -165,7 +180,10 @@ struct AirSIMAPI: Sendable {
     func smsStatus() async throws -> SMSStatus { try await get("api/sms/status") }
     func simIdentity() async throws -> SIMIdentity { try await get("api/sim/identity") }
     func registerVoIPPush(_ registration: AgentPushRegistration) async throws {
-        try await post("api/push/register", registration)
+        var personal = registration
+        personal.notificationForwarding = nil
+        personal.vowlanSecret = nil
+        try await post("api/push/register", personal)
     }
     func pushStatus() async throws -> AgentPushStatus { try await get("api/push/status") }
     func setPushCloudEnabled(_ enabled: Bool) async throws {
@@ -351,8 +369,14 @@ struct AirSIMAPI: Sendable {
     }
     func audioHostConfig() async throws -> MaVoAudioHostConfig { try await get("api/calls/audio/host/config") }
 
-    func sendSMS(to phone: String, message: String, simAccount: String? = nil) async throws -> SMSSendResult {
-        var payload = ["phone": phone, "message": message]
+    func sendSMS(to phone: String, message: String, simAccount: String? = nil, requestID: UUID = UUID(),
+                 slot: Int? = nil, subscription: Int? = nil) async throws -> SMSSendResult {
+        var payload = ["phone": phone, "message": message, "request_id": requestID.uuidString.lowercased(),
+                       "time": String(Int64(Date().timeIntervalSince1970))]
+        if let slot, let subscription, slot >= 0, subscription >= 0 {
+            payload["slot"] = String(slot)
+            payload["subscription"] = String(subscription)
+        }
         if let simAccount, !simAccount.isEmpty { payload["sim_account"] = simAccount }
         return try await postDecoded("api/sms/send", payload, timeout: 80)
     }

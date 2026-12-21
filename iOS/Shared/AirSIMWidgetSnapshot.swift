@@ -279,17 +279,31 @@ struct AirSIMWidgetStore {
         self.fileURL = container.appendingPathComponent("widget-snapshot-v1.json")
     }
     func load() -> AirSIMWidgetSnapshot {
-        guard let fileURL, let data = try? Data(contentsOf: fileURL), data.count < 256_000,
-              let snapshot = try? JSONDecoder().decode(AirSIMWidgetSnapshot.self, from: data),
+        guard let fileURL, let data = try? PersonalFile(fileURL, widget: true).read(), data.count < 256_000,
+              var snapshot = try? JSONDecoder().decode(AirSIMWidgetSnapshot.self, from: data),
               snapshot.version == 1 else { return .empty }
+        // Purge pre-upgrade previews even if no widget is currently installed.
+        if snapshot.messages?.contains(where: { $0.contentPreview != nil }) == true {
+            snapshot = sanitized(snapshot)
+            _ = save(snapshot)
+        }
         return snapshot
+    }
+    private func sanitized(_ value: AirSIMWidgetSnapshot) -> AirSIMWidgetSnapshot {
+        var copy = value
+        copy.messages = value.messages?.map { message in
+            var item = message
+            item.contentPreview = nil
+            return item
+        }
+        return copy
     }
     @discardableResult
     func save(_ snapshot: AirSIMWidgetSnapshot) -> Bool {
         guard let fileURL else { return false }
         do {
-            let data = try JSONEncoder().encode(snapshot)
-            try data.write(to: fileURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            let data = try JSONEncoder().encode(sanitized(snapshot))
+            try PersonalFile(fileURL, widget: true).write(data)
             return true
         } catch { return false }
     }
@@ -299,12 +313,12 @@ enum AirSIMWidgetDestination: String, CaseIterable {
     case status, dial, messages, contacts, recents
     func url(agentID: String? = nil) -> URL {
         var c = URLComponents()
-        c.scheme = "airsim"; c.host = "widget"; c.path = "/" + rawValue
+        c.scheme = "airsim-personal"; c.host = "widget"; c.path = "/" + rawValue
         if let agentID { c.queryItems = [.init(name: "agent", value: agentID)] }
         return c.url!
     }
     static func parse(_ url: URL) -> (destination: Self, agentID: String?)? {
-        guard url.scheme?.lowercased() == "airsim", url.host == "widget",
+        guard ["airsim-personal", "airsim"].contains(url.scheme?.lowercased() ?? ""), url.host == "widget",
               url.user == nil, url.password == nil, url.port == nil,
               let destination = Self(rawValue: String(url.path.dropFirst())),
               let c = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }

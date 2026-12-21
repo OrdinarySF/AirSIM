@@ -9,7 +9,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>zh_CN</string>
 	<key>CFBundleDisplayName</key>
-	<string>AirSIM</string>
+	<string>AirSIM Personal</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -25,7 +25,7 @@
 			<string>$(PRODUCT_BUNDLE_IDENTIFIER).messaging</string>
 			<key>CFBundleURLSchemes</key>
 			<array>
-				<string>im</string>
+				<string>$(AIRSIM_MESSAGING_SCHEME)</string>
 			</array>
 		</dict>
 		<dict>
@@ -35,7 +35,7 @@
 			<string>$(PRODUCT_BUNDLE_IDENTIFIER).liveactivity</string>
 			<key>CFBundleURLSchemes</key>
 			<array>
-				<string>airsim</string>
+				<string>airsim-personal</string>
 			</array>
 		</dict>
 	</array>
@@ -52,7 +52,7 @@
 	<key>AirSIMAPNSEnvironment</key>
 	<string>$(AIRSIM_APNS_ENVIRONMENT)</string>
 	<key>AirSIME2EKeychainGroup</key>
-	<string>$(AppIdentifierPrefix)airsim.e2e-sms</string>
+	<string>$(AppIdentifierPrefix)$(AIRSIM_BASE_BUNDLE).e2e-sms</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 	<key>LSRequiresIPhoneOS</key>

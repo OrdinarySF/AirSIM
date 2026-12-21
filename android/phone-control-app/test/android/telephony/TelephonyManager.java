@@ -1,6 +1,9 @@
 package android.telephony;
 import android.telecom.PhoneAccountHandle;
 public class TelephonyManager {
+    public boolean smsCapable;
+    public boolean isSmsCapable() { return smsCapable; }
+    public boolean isDeviceSmsCapable() { return isSmsCapable(); }
     public int subscriptionId = -1;
     public int modernLookupCount;
     public int getSubscriptionId(PhoneAccountHandle handle) { modernLookupCount++; return subscriptionId; }

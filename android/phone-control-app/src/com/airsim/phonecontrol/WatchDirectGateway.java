@@ -30,6 +30,11 @@ final class WatchDirectGateway {
     private WatchDirectGateway() {}
 
     static Reply handle(Context context, String method, String path, Map<String,String> headers, byte[] body) throws Exception {
+        return handle(context, method, path, headers, body, null);
+    }
+
+    static Reply handle(Context context, String method, String path, Map<String,String> headers,
+                        byte[] body, String requiredOwner) throws Exception {
         if (!RuntimeMode.isStandalone(context)) return new Reply(404, "{}");
         if (!"POST".equals(method) || !java.util.Set.of("/api/watch/status", "/api/watch/answer", "/api/watch/hangup").contains(path))
             return new Reply(404, "{}");
@@ -41,6 +46,7 @@ final class WatchDirectGateway {
         String signature = headers.getOrDefault("x-airsim-vowlan-signature", "");
         String canonical = VoWLANAuth.canonicalRequest(method, path, body, timestamp, nonce);
         for (var parent : VoWLANPairingStore.records(context)) {
+            if (HostProfile.PERSONAL && !parent.id().equals(requiredOwner)) continue;
             byte[] root = parent.secretCopy(); byte[] key = WatchMediaGrant.controlKey(root); Arrays.fill(root, (byte)0);
             try {
                 if (!VoWLANAuth.verify(key, signature, canonical, timestamp, now)) continue;

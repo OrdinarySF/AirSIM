@@ -16,6 +16,14 @@ final class WatchMediaSessions {
         if (issued.size() >= 64) throw new SecurityException("watch session capacity");
         issued.put(grant.encoded, new Issued(grant, identityCurrent));
     }
+    static synchronized java.util.List<String> attaching(String owner, long now) {
+        var candidates = new java.util.ArrayList<String>();
+        for (Issued entry : issued.values()) {
+            if (entry.grant.owner.equals(owner) && now < entry.grant.expiresAt)
+                candidates.add(entry.grant.encoded);
+        }
+        return candidates;
+    }
     static synchronized void revoke(String encoded) { issued.remove(encoded); }
     static synchronized WatchMediaGrant media(Context context, String encoded, long now, boolean attaching) {
         Issued entry = issued.get(encoded);

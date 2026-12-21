@@ -3,7 +3,7 @@ import Foundation
 
 enum VoWLANAuthenticatedHealth {
     static func fetch(agentID: String, endpoint: VoWLANEndpoint, credential: VoWLANCredential,
-                      timeout: TimeInterval = 8, transport: LocalDeviceDirectory.HealthTransport) async throws -> VoWLANHealthIdentity {
+                      timeout: TimeInterval = 8, transport: LocalDeviceDirectory.HealthTransport?) async throws -> VoWLANHealthIdentity {
         let signature = try VoWLANRequestSigner(credential: credential).sign(method: "GET", path: "/v1/health", body: Data())
         var request = URLRequest(url: endpoint.controlBaseURL.appendingPathComponent("v1/health"))
         // Tailscale/VPN round trips can exceed the old 4s budget even when the
@@ -11,7 +11,9 @@ enum VoWLANAuthenticatedHealth {
         request.timeoutInterval = timeout
         request.cachePolicy = .reloadIgnoringLocalCacheData
         VoWLANController.apply(signature, to: &request)
-        let response = try await transport(request)
+        let response: WiredHTTPResponse
+        if let transport { response = try await transport(request) }
+        else { response = try await LANHTTPTransport(credential: credential).send(request) }
         if response.statusCode == 429 || (500...599).contains(response.statusCode) {
             throw APIError.http(response.statusCode, nil)
         }
@@ -58,8 +60,8 @@ enum LocalDeviceDisplayPolicy {
 /// failure flag here, never the key or the push identifier.
 enum PairingSMSStatus {
     private static func failureKey(_ id: String) -> String { "airsim.pairing.sms-write-failed." + id }
-    static func writeFailed(_ id: String) -> Bool { UserDefaults.standard.bool(forKey: failureKey(id)) }
-    static func reset(_ id: String) { UserDefaults.standard.removeObject(forKey: failureKey(id)) }
+    static func writeFailed(_ id: String) -> Bool { UserDefaults.standard.local.bool(forKey: failureKey(id)) }
+    static func reset(_ id: String) { UserDefaults.standard.local.removeObject(forKey: failureKey(id)) }
 
     static func commit(_ change: E2EPairingKeyChange, agentID: String, store: any E2EKeyStoring) {
         do {
@@ -75,7 +77,7 @@ enum PairingSMSStatus {
             }
             reset(agentID)
         } catch {
-            UserDefaults.standard.set(true, forKey: failureKey(agentID))
+            UserDefaults.standard.local.set(true, forKey: failureKey(agentID))
         }
     }
 }
@@ -84,7 +86,7 @@ enum PairingSMSStatus {
 final class LocalDeviceDirectory: ObservableObject {
     typealias HealthTransport = @Sendable (URLRequest) async throws -> WiredHTTPResponse
     private let credentials: any LocalDeviceCredentialStoring
-    private let healthTransport: HealthTransport
+    private let healthTransport: HealthTransport?
     private let telemetryInterval: Duration
     private let legacyBinding: () -> String?
     private let bluetoothReady: (String) -> Bool
@@ -137,9 +139,7 @@ final class LocalDeviceDirectory: ObservableObject {
          apiFactory: @escaping @Sendable (LocalAgentRoute) -> AirSIMAPI = { AirSIMAPI(route: $0) },
          e2eKeys: any E2EKeyStoring = KeychainE2EKeyStore.shared,
          telemetryInterval: Duration = .seconds(60),
-         healthTransport: @escaping HealthTransport = { request in
-             try await WiredHTTPTransport().send(request)
-         }) {
+         healthTransport: HealthTransport? = nil) {
         self.credentials = credentials; self.legacyBinding = legacyBinding
         self.bluetoothReady = bluetoothReady; self.healthTransport = healthTransport
         self.apiFactory = apiFactory
@@ -349,6 +349,12 @@ final class LocalDeviceDirectory: ObservableObject {
         peers.removeValue(forKey: agentID)?.cancelPolling()
         pendingPairings.removeValue(forKey: agentID)
         try await accessCredentials { $0.remove(agentID: agentID) }
+        e2eKeys.remove(agentID: agentID)
+        do {
+            guard try e2eKeys.record(agentID: agentID) == nil else { throw E2EKeyStoreError.unavailable }
+        } catch E2EKeyStoreError.unconfigured {
+            // A build without the SMS entitlement has no shared keys.
+        }
         objectWillChange.send()
     }
     func start() {

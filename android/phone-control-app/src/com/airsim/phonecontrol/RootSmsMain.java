@@ -13,7 +13,7 @@ import java.util.ArrayList;
 
 /**
  * Root-only helper launched as app_process by KernelSU. It never receives shell
- * metacharacters on its command line: the JSON payload is read from an app-private file.
+ * metacharacters on its command line. Personal uses the parent pipe, older variants a private file.
  */
 public final class RootSmsMain {
     private RootSmsMain() {}
@@ -29,7 +29,9 @@ public final class RootSmsMain {
         String stage = "prepare";
         try {
             if (android.os.Looper.myLooper() == null) android.os.Looper.prepareMainLooper();
-            String input = args.length > 0 && !args[0].isEmpty()
+            if (HostPreferences.PRIVATE && (android.os.Process.myUid() != 0 ||
+                    (args.length > 0 && !args[0].isEmpty()))) { result("error:invalid"); return; }
+            String input = !HostPreferences.PRIVATE && args.length > 0 && !args[0].isEmpty()
                     ? readAll(new java.io.FileInputStream(args[0])) : readAll(System.in);
             JSONObject payload = new JSONObject(input);
             String destination = payload.optString("destination", "").trim();

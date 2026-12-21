@@ -1,0 +1,25 @@
+log_skip
+header Cache-Control no-store
+request_body {
+	max_size 64KiB
+}
+@relay path /healthz /v1/devices/* /v1/live-activities/register /v1/events/* /v1/commands/* /v1/calls/* /v2/devices/* /v2/events/* /v2/commands/* /v2/calls/*
+handle @relay {
+	reverse_proxy https://airsim-private-relay:8787 {
+		transport http {
+			versions 1.1
+			tls_server_name airsim-private-relay
+			tls_trust_pool file /run/airsim-edge/server-ca.pem
+			tls_client_auth /run/airsim-edge/client.pem /run/airsim-edge/client.key
+		}
+		header_up Host {hostport}
+		header_up X-Forwarded-Proto https
+		header_up -Forwarded
+	}
+}
+handle {
+	respond 404
+}
+handle_errors {
+	respond "{err.status_text}" {err.status_code}
+}

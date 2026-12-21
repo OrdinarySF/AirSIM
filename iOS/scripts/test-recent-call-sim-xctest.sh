@@ -27,7 +27,7 @@ for name in ('E2ESMS.swift', 'E2ESMSPush.swift', 'E2EKeyStore.swift'):
     (src/name).write_text((root/'AirSIM'/name).read_text())
 (src/'CallerNumber.swift').write_text((root/'Shared/CallerNumber.swift').read_text())
 view = (root/'AirSIM/RootView.swift').read_text()
-(src/'Choice.swift').write_text('import Foundation\n'+view[view.index('struct CallbackSIMDialRequest:'):view.index('private struct CallbackSIMDialChoice:')])
+(src/'Choice.swift').write_text('import Foundation\n'+view[view.index('struct CallbackSIMDialRequest:'):].split('\n}', 1)[0]+'\n}\n')
 diag = (root/'AirSIM/VoIPPushController.swift').read_text()
 (src/'Diagnostics.swift').write_text('import Foundation\n'+diag[diag.index('enum CloudSelfTestStepID:'):diag.index('struct CloudModeCapabilities:')])
 s = (root/'AirSIMTests/MinimalSMSAndHangupTests.swift').read_text()

@@ -76,23 +76,21 @@ actor AgentVerboseTraceRecorder {
         guard enabled else { return nil }
         let context = AgentVerboseTraceContext(
             id: String(UUID().uuidString.prefix(8)).lowercased(),
-            method: method.uppercased(),
-            path: path,
-            startedAt: Date(), category: category
+            method: ["GET","POST","PUT","DELETE"].contains(method.uppercased()) ? method.uppercased() : "REQUEST",
+            path: "API",
+            startedAt: Date(), category: "http"
         )
         append(
             context,
             stage: .request,
-            detail: bodyBytes > 0 ? "发起请求 · body \(bodyBytes) B" : "发起请求"
+            detail: "发起请求"
         )
         return context
     }
 
     func recordRoute(_ context: AgentVerboseTraceContext, route: String, attempt: Int, error: String? = nil) {
         guard enabled else { return }
-        var detail = "第 \(attempt) 次尝试 · \(route)"
-        if let error, !error.isEmpty { detail += " · \(error)" }
-        append(context, stage: .route, detail: detail)
+        append(context, stage: .route, detail: error == nil ? "选择线路" : "线路不可用")
     }
 
     func finish(_ context: AgentVerboseTraceContext, statusCode: Int, responseBytes: Int) {
@@ -100,7 +98,7 @@ actor AgentVerboseTraceRecorder {
         append(
             context,
             stage: .response,
-            detail: "HTTP \(statusCode) · response \(responseBytes) B",
+            detail: (100...599).contains(statusCode) ? "HTTP \(statusCode)" : "HTTP",
             elapsedMilliseconds: elapsed(from: context)
         )
         persist()
@@ -111,7 +109,7 @@ actor AgentVerboseTraceRecorder {
         append(
             context,
             stage: .failure,
-            detail: Self.redact(error),
+            detail: "请求失败",
             elapsedMilliseconds: elapsed(from: context)
         )
         persist()
@@ -127,22 +125,18 @@ actor AgentVerboseTraceRecorder {
         isFailure: Bool = false
     ) {
         guard enabled else { return }
-        let traceID = fields["trace_id"] ?? fields["command_id"].map { String($0.prefix(8)) }
-        entries.append(
-            AgentVerboseTraceEntry(
-                id: UUID(),
-                traceID: traceID ?? "--------",
-                timestamp: Date(),
-                stage: isFailure ? .failure : .event,
-                method: phase.uppercased(),
-                path: title,
-                detail: detail,
-                elapsedMilliseconds: nil,
-                source: source.uppercased(),
-                category: category,
-                fields: fields
-            )
-        )
+        // Only fixed vocabulary reaches the recorder. Inputs may include arbitrary
+        // server responses, tokens, routes, caller IDs or SMS bodies.
+        let phases = ["media_admission", "engine_ready", "install_tap", "state", "failure",
+                      "dial_command", "start", "stop", "connected", "disconnected", "failed"]
+        let kind = ["http", "vowlan", "voble", "pushkit", "audio", "call-audio", "relay"]
+            .contains(category) ? category : "app"
+        entries.append(AgentVerboseTraceEntry(
+            id: UUID(), traceID: "--------", timestamp: Date(),
+            stage: isFailure ? .failure : .event,
+            method: phases.contains(phase) ? phase.uppercased() : "EVENT",
+            path: kind == "voble" ? "蓝牙语音" : kind, detail: "",
+            elapsedMilliseconds: nil, source: "APP", category: kind, fields: nil))
         trimIfNeeded()
         persist()
     }
@@ -172,30 +166,7 @@ actor AgentVerboseTraceRecorder {
 
     func recordFailure(category: String, phase: String, error: Error,
                        file: String = #fileID, function: String = #function, line: Int = #line) {
-        var fields = ["phase": phase, "file": file, "function": function, "line": String(line)]
-        var current: NSError? = error as NSError
-        var seen = Set<ObjectIdentifier>()
-        for depth in 0..<4 {
-            guard let value = current, seen.insert(ObjectIdentifier(value)).inserted else { break }
-            let prefix = depth == 0 ? "error" : "underlying_\(depth)"
-            fields["\(prefix)_domain"] = value.domain
-            fields["\(prefix)_code"] = String(value.code)
-            fields["\(prefix)_message"] = Self.redact(value.localizedDescription)
-            if let reason = value.localizedFailureReason { fields["\(prefix)_reason"] = Self.redact(reason) }
-            if let recovery = value.localizedRecoverySuggestion { fields["\(prefix)_recovery"] = Self.redact(recovery) }
-            current = value.userInfo[NSUnderlyingErrorKey] as? NSError
-        }
-        recordEvent(source: "APP", category: category, phase: phase,
-                    title: "链路异常", detail: Self.redact(error.localizedDescription), fields: fields, isFailure: true)
-    }
-
-    private static func redact(_ text: String) -> String {
-        var value = String(text.prefix(1500))
-        for pattern in ["https?://[^\\s]+", "(?i)(token|secret|password|authorization)[=:]\\s*[^\\s]+",
-                        "[A-Za-z0-9_+/-]{32,}={0,2}", "\\+?[0-9]{11,15}"] {
-            value = value.replacingOccurrences(of: pattern, with: "[REDACTED]", options: .regularExpression)
-        }
-        return value
+        recordEvent(source: "APP", category: category, phase: phase, title: "链路异常", isFailure: true)
     }
 
     func clear() {
@@ -224,19 +195,6 @@ actor AgentVerboseTraceRecorder {
                 "trace=\(entry.traceID) stage=\(entry.stage.rawValue) " +
                 "\(entry.method) \(entry.path)\(elapsed) \(fields) \(entry.detail)"
             )
-        }
-        for event in agentEvents {
-            let trace = event.fields["trace_id"].map { " trace=\($0)" } ?? ""
-            let fields = event.fields
-                .filter { $0.key != "trace_id" }
-                .sorted { $0.key < $1.key }
-                .map { "\($0.key)=\($0.value)" }
-                .joined(separator: " ")
-            lines.append(
-                "\(event.timestamp) [AGENT] seq=\(event.sequence)\(trace) " +
-                "\(event.category)/\(event.direction) \(event.summary) \(fields)"
-            )
-            if !event.payload.isEmpty { lines.append(event.payload) }
         }
         return lines.joined(separator: "\n")
     }
@@ -282,7 +240,7 @@ actor AgentVerboseTraceRecorder {
                 at: persistenceURL.deletingLastPathComponent(),
                 withIntermediateDirectories: true
             )
-            try JSONEncoder().encode(entries).write(to: persistenceURL, options: .atomic)
+            try PersonalFile(persistenceURL).write(JSONEncoder().encode(entries))
         } catch {
             // Verbose tracing must never block the command it is observing.
         }
@@ -290,7 +248,7 @@ actor AgentVerboseTraceRecorder {
 
     private static func load(from url: URL?) -> [AgentVerboseTraceEntry] {
         guard let url,
-              let data = try? Data(contentsOf: url),
+              let data = try? PersonalFile(url).read(),
               let decoded = try? JSONDecoder().decode([AgentVerboseTraceEntry].self, from: data) else {
             return []
         }
@@ -301,7 +259,7 @@ actor AgentVerboseTraceRecorder {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)
             .first?
             .appendingPathComponent("AirSIM", isDirectory: true)
-            .appendingPathComponent("agent-verbose-trace.json")
+            .appendingPathComponent("local-timeline-v1.json")
     }
 
     private static let iso8601: ISO8601DateFormatter = {

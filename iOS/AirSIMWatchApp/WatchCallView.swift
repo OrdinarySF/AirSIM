@@ -42,6 +42,10 @@ struct WatchCallView: View {
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { session.requestLatestState() }
         }
+        .onChange(of: session.peerRevision) { _, _ in
+            showingSMS = false
+            dialNumber = ""
+        }
         .onChange(of: session.call.phase) { _, phase in
             if phase == .incoming || phase == .connecting || phase == .active { showingSMS = false }
         }
@@ -75,9 +79,10 @@ struct WatchCallView: View {
         }
         .background(Color.black)
         .alert("连接状态", isPresented: $showConnectionStatus) {
+            Button("重新建立加密连接") { session.renewCompanionKeys() }
             Button("好", role: .cancel) {}
         } message: {
-            Text("\(session.pushStatus)\n\(session.microphoneStatus)\n\(session.connectionTiming)\n\(session.hangupFeedback?.text ?? "无待处理挂断提示")\n拨号需要配对 iPhone 可通信，且 VoWLAN 或云端可用。安全直连接听需网关支持；不支持时由 iPhone 协作。通话音频在手表收发；连接蓝牙设备时，输出由 watchOS 选择。")
+            Text("\(session.encryptionStatus)\n\(session.pushStatus)\n\(session.microphoneStatus)\n\(session.connectionTiming)\n\(session.hangupFeedback?.text ?? "无待处理挂断提示")\n拨号需要配对 iPhone 可通信，且 VoWLAN 或云端可用。安全直连接听需网关支持；不支持时由 iPhone 协作。通话音频在手表收发；连接蓝牙设备时，输出由 watchOS 选择。")
         }
         .alert("拨号失败", isPresented: Binding(
             get: { session.errorMessage != nil },

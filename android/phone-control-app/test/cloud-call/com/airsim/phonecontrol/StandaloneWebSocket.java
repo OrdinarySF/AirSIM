@@ -6,18 +6,23 @@ import java.net.URI;
 /** Replace only the external transport; run the real CloudSession loop. */
 final class StandaloneWebSocket implements Closeable {
     record Message(int opcode, byte[] payload) {}
-    interface Connect { StandaloneWebSocket run() throws Exception; }
+    interface Connect { StandaloneWebSocket run(URI target, String bearer) throws Exception; }
     interface Read { Message run() throws Exception; }
     static Connect next;
     static int attempts;
     final Read reader;
     boolean closed;
+    String direction;
     StandaloneWebSocket(Read reader) { this.reader = reader; }
-    static StandaloneWebSocket connect(URI target, String token) throws Exception { attempts++; return next.run(); }
+    static StandaloneWebSocket connect(URI target, String token) throws Exception { attempts++; return next.run(target, token); }
     Message read() throws Exception { return reader.run(); }
     final java.util.List<String> text = new java.util.concurrent.CopyOnWriteArrayList<>();
     final java.util.concurrent.atomic.AtomicInteger frames = new java.util.concurrent.atomic.AtomicInteger();
     void writeText(String text) { this.text.add(text); }
-    void writeBinary(byte[] bytes) { frames.incrementAndGet(); }
+    void writeBinary(byte[] bytes) {
+        if (bytes.length != 349 || java.nio.ByteBuffer.wrap(bytes).getInt() != 0x41535631 || bytes[4] != 2)
+            throw new AssertionError("unprotected cloud audio");
+        frames.incrementAndGet();
+    }
     public void close() { closed = true; }
 }

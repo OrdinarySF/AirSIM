@@ -55,7 +55,9 @@ public final class RootBridgeMain {
                 while (!server.isClosed()) {
                     try (Socket client = server.accept()) {
                         client.setSoTimeout(6_000);
-                        if (!handle(client, service, token)) break;
+                        Socket channel = HostProfile.PERSONAL ? com.airsim.bridge.ProtectedSocket.local(client,
+                                token.getBytes(StandardCharsets.US_ASCII), "root", true) : client;
+                        if (!handle(channel, service, token)) break;
                     } catch (Throwable error) {
                         // A malformed or timed-out client must not take down PCM.
                     }
@@ -183,7 +185,7 @@ public final class RootBridgeMain {
     }
 
     private static String readToken(String path) throws Exception {
-        try (FileInputStream input = new FileInputStream(path)) {
+        try (var input = HostPreferences.PRIVATE ? System.in : new FileInputStream(path)) {
             byte[] bytes = new byte[256];
             int count = input.read(bytes);
             if (count <= 0) throw new IllegalStateException("empty token");

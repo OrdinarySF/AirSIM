@@ -14,5 +14,5 @@ transport = 'private final class WatchLocalPCMTransport:' + transport
 harness = (root/'WatchTransportSmoke/main.swift').read_text()
 (out/'main.swift').write_text(harness + '\n' + transport)
 PY
-xcrun swiftc -module-cache-path "$OUT/cache" "$OUT/main.swift" -o "$OUT/checks"
+xcrun swiftc -module-cache-path "$OUT/cache" "$ROOT/AirSIM/LANSession.swift" "$ROOT/AirSIMTests/LANPeer.swift" "$OUT/main.swift" -o "$OUT/checks"
 "$OUT/checks"

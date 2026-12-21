@@ -47,7 +47,7 @@ public final class IncomingSMSReceiver extends BroadcastReceiver {
                     StandaloneAgentGateway.get(application).sendSMSEvent(event.toString());
                 } else {
                     new StandaloneSMSStore(application).add(event, true);
-                    AgentWatchdogService.start(application);
+                    HostProfile.start(application);
                 }
                 BridgeLog.info("incoming_sms_queued delivery_id=" + DebugRedactor.safeIdentifier(id));
             } catch (Exception error) {

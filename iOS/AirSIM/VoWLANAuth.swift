@@ -152,7 +152,12 @@ enum VoWLANCredentialStore {
     }
 
     static func loadOrCreate() throws -> VoWLANCredential {
-        if let existing = load() { return existing }
+        var existing = queryWithoutValue()
+        existing[kSecReturnData as String] = true
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(existing as CFDictionary, &item)
+        if status == errSecSuccess, let data = item as? Data, let credential = decode(data) { return credential }
+        guard status == errSecItemNotFound else { throw VoWLANAuthError.randomUnavailable }
         var bytes = [UInt8](repeating: 0, count: 32)
         guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
             throw VoWLANAuthError.randomUnavailable
@@ -165,7 +170,6 @@ enum VoWLANCredentialStore {
             kSecValueData as String: encode(credential),
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
         ]
-        SecItemDelete(queryWithoutValue() as CFDictionary)
         guard SecItemAdd(query as CFDictionary, nil) == errSecSuccess else {
             throw VoWLANAuthError.randomUnavailable
         }
@@ -293,7 +297,7 @@ enum VoWLANPairingRecordStore {
 
     static func records(defaults: UserDefaults = .standard) -> [VoWLANPairingRecord] {
         recordsLock.lock(); defer { recordsLock.unlock() }
-        guard let data = defaults.data(forKey: key),
+        guard let data = defaults.local.data(forKey: key),
               let values = try? JSONDecoder().decode([VoWLANPairingRecord].self, from: data) else {
             return []
         }
@@ -345,11 +349,11 @@ enum VoWLANPairingRecordStore {
         )
         values.append(record)
         values.sort { $0.lastSeenAt > $1.lastSeenAt }
-        defaults.set(try? JSONEncoder().encode(values), forKey: key)
+        defaults.local.set(try? JSONEncoder().encode(values), forKey: key)
     }
 
     private static func exclusions(_ defaults: UserDefaults) -> [String: [VoWLANPairingRecord.Endpoint]] {
-        guard let data = defaults.data(forKey: excludedKey) else { return [:] }
+        guard let data = defaults.local.data(forKey: excludedKey) else { return [:] }
         return (try? JSONDecoder().decode([String: [VoWLANPairingRecord.Endpoint]].self, from: data)) ?? [:]
     }
     private static func exclude(agentID: String, value: VoWLANPairingRecord.Endpoint, defaults: UserDefaults) {
@@ -357,7 +361,7 @@ enum VoWLANPairingRecordStore {
         var entries = values[agentID] ?? []
         if !entries.contains(where: { $0.matches(value) }) { entries.append(value) }
         values[agentID] = entries
-        defaults.set(try? JSONEncoder().encode(values), forKey: excludedKey)
+        defaults.local.set(try? JSONEncoder().encode(values), forKey: excludedKey)
     }
     static func isExcluded(agentID: String, endpoint: VoWLANEndpoint, defaults: UserDefaults = .standard) -> Bool {
         recordsLock.lock(); defer { recordsLock.unlock() }
@@ -370,7 +374,7 @@ enum VoWLANPairingRecordStore {
         var values = exclusions(defaults)
         let value = VoWLANPairingRecord.Endpoint(endpoint)
         values[agentID]?.removeAll { $0.matches(value) }
-        defaults.set(try? JSONEncoder().encode(values), forKey: excludedKey)
+        defaults.local.set(try? JSONEncoder().encode(values), forKey: excludedKey)
     }
     static func removeEndpoint(agentID: String, endpoint: VoWLANPairingRecord.Endpoint, defaults: UserDefaults = .standard) {
         recordsLock.lock(); defer { recordsLock.unlock() }
@@ -379,19 +383,19 @@ enum VoWLANPairingRecordStore {
         for index in values.indices where values[index].agentID == agentID {
             values[index].endpoints.removeAll { $0.matches(endpoint) }
         }
-        defaults.set(try? JSONEncoder().encode(values), forKey: key)
+        defaults.local.set(try? JSONEncoder().encode(values), forKey: key)
     }
 
     static func remove(agentID: String, defaults: UserDefaults = .standard) {
         recordsLock.lock(); defer { recordsLock.unlock() }
         let values = records(defaults: defaults).filter { $0.agentID != agentID }
-        defaults.set(try? JSONEncoder().encode(values), forKey: key)
+        defaults.local.set(try? JSONEncoder().encode(values), forKey: key)
     }
 
     static func removeAll(defaults: UserDefaults = .standard) {
         recordsLock.lock(); defer { recordsLock.unlock() }
-        defaults.removeObject(forKey: key)
-        defaults.removeObject(forKey: excludedKey)
+        defaults.local.removeObject(forKey: key)
+        defaults.local.removeObject(forKey: excludedKey)
     }
 }
 

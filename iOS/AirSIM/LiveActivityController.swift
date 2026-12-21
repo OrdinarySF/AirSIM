@@ -23,8 +23,8 @@ enum LiveActivityAgentOrder {
         _ agents: [AndroidAgentPresentation],
         defaults: UserDefaults = .standard
     ) -> [AndroidAgentPresentation] {
-        let pinned = Set(defaults.stringArray(forKey: pinnedKey) ?? [])
-        let order = defaults.stringArray(forKey: orderKey) ?? []
+        let pinned = Set(defaults.local.stringArray(forKey: pinnedKey) ?? [])
+        let order = defaults.local.stringArray(forKey: orderKey) ?? []
         let rank = Dictionary(uniqueKeysWithValues: order.enumerated().map { ($1, $0) })
         return agents.sorted { left, right in
             let leftPinned = pinned.contains(left.id)
@@ -43,13 +43,13 @@ enum LiveActivityAgentOrder {
     }
 
     static func isPinned(_ id: String, defaults: UserDefaults = .standard) -> Bool {
-        Set(defaults.stringArray(forKey: pinnedKey) ?? []).contains(id)
+        Set(defaults.local.stringArray(forKey: pinnedKey) ?? []).contains(id)
     }
 
     static func togglePin(_ id: String, defaults: UserDefaults = .standard) {
-        var pinned = Set(defaults.stringArray(forKey: pinnedKey) ?? [])
+        var pinned = Set(defaults.local.stringArray(forKey: pinnedKey) ?? [])
         if pinned.contains(id) { pinned.remove(id) } else { pinned.insert(id) }
-        defaults.set(Array(pinned).sorted(), forKey: pinnedKey)
+        defaults.local.set(Array(pinned).sorted(), forKey: pinnedKey)
     }
 
     /// Moves one row within the currently visible order and persists the full
@@ -65,7 +65,7 @@ enum LiveActivityAgentOrder {
         let target = index + delta
         guard ids.indices.contains(target) else { return }
         ids.swapAt(index, target)
-        defaults.set(ids, forKey: orderKey)
+        defaults.local.set(ids, forKey: orderKey)
     }
 }
 
@@ -125,7 +125,7 @@ struct LiveActivityAgentSnapshot: Equatable {
             .map { $0 / capacity } ?? page
         self.page = LiveActivityAgentPaging.pageIndex(requestedPage, for: agents.count, pageSize: pageSize)
         // Only the visible page enters ActivityKit; the complete directory stays in the app.
-        self.agents = LiveActivityAgentPaging.slice(agents, requestedPage: self.page, pageSize: pageSize).map { value in
+        var visible = LiveActivityAgentPaging.slice(agents, requestedPage: self.page, pageSize: pageSize).map { value in
             AirSIMCallActivityAttributes.ContentState.AgentSummary(
                 id: value.id,
                 name: value.deviceName,
@@ -142,7 +142,22 @@ struct LiveActivityAgentSnapshot: Equatable {
         }
         // The visible current row already supplies the compact island's SIMs.
         // Avoid duplicating those numbers in the size-limited ActivityKit payload.
-        currentSIMSignals = self.agents.contains(where: \.isCurrent) ? nil : currentSignals
+        var extra = visible.contains(where: \.isCurrent) ? nil : currentSignals
+        // Keep large multi-line rosters in the app. If the device rows alone
+        // exceed 3 KiB, reserve space for ActivityKit attributes and status.
+        if visible.contains(where: { ($0.simSignals?.count ?? 0) > 2 }) || (extra?.count ?? 0) > 2 {
+            let encoder = JSONEncoder()
+            let deviceBytes = (try? encoder.encode(visible).count) ?? Int(UInt16.max)
+            let extraBytes = (try? encoder.encode(extra).count) ?? Int(UInt16.max)
+            if deviceBytes + extraBytes > 3072 {
+                for index in visible.indices {
+                    visible[index].simSignals = visible[index].simSignals.map { Array($0.prefix(2)) }
+                }
+                extra = extra.map { Array($0.prefix(2)) }
+            }
+        }
+        self.agents = visible
+        currentSIMSignals = extra
     }
 }
 
@@ -426,9 +441,6 @@ final class LiveActivityController {
             } else if request.appIsActive, store.available {
                 do { selectedID = try store.create(state) }
                 catch {
-#if DEBUG
-                    print("[AirSIM LiveActivity] create_failed error=\(error)")
-#endif
                 }
             }
         }

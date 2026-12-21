@@ -56,21 +56,46 @@ for artifact in api aidl shared provider; do
   SHIZUKU_JARS+=("$jar_path")
 done
 SHIZUKU_JARS+=("$DEPS/androidx-annotation.jar")
-SHIZUKU_JARS+=("$(sh "$ROOT/crypto-dependency.sh")")
+CRYPTO_JAR=$(sh "$ROOT/crypto-dependency.sh")
+SHIZUKU_JARS+=("$CRYPTO_JAR")
 CLASSPATH="$ANDROID_JAR:$(IFS=:; echo "${SHIZUKU_JARS[*]}")"
 
 SOURCES=()
-while IFS= read -r -d '' source; do SOURCES+=("$source"); done < <(find "$ROOT/src" -name '*.java' -print0)
-while IFS= read -r -d '' source; do SOURCES+=("$source"); done < <(find "$ROOT/../phone-audio-bridge/src" -name '*.java' -print0)
-"$JAVA_HOME/bin/javac" -source 17 -target 17 -Xlint:all -classpath "$CLASSPATH" -d "$CLASSES" "${SOURCES[@]}"
+SOURCE_PATH=()
+RES="$ROOT/res"
+if [ "${1:-}" = --personal ]; then
+  PERSONAL="$ROOT/../../android-standalone/personal"
+  RES="$OUT/res"
+  mkdir -p "$RES/drawable"
+  cp -R "$ROOT"/res/{mipmap-*,raw,values,xml} "$RES/"
+  cp "$ROOT"/res/drawable/{ic_launcher_foreground,local_back,local_status,local_person,local_sim,local_sms,local_call,local_settings}.xml "$RES/drawable/"
+  cp "$PERSONAL/data_extraction_rules.xml" "$RES/xml/"
+  # Compile only the manifest roots, app_process entry points and their dependencies.
+  SOURCE_PATH=(-sourcepath "$PERSONAL/src:$ROOT/src:$ROOT/../phone-audio-bridge/src" -implicit:class)
+  while IFS= read -r name; do
+    file="${name//.//}.java"
+    if [ -f "$PERSONAL/src/$file" ]; then SOURCES+=("$PERSONAL/src/$file")
+    else SOURCES+=("$ROOT/src/$file"); fi
+  done < "$MANIFEST_SOURCE.roots"
+  SOURCES+=("$ROOT"/src/com/airsim/phonecontrol/{RootBridgeMain,RootSmsMain,ShizukuBridgeUserService}.java
+            "$ROOT/../phone-audio-bridge/src/com/airsim/bridge/PhoneAudioBridge.java")
+else
+  while IFS= read -r -d '' source; do SOURCES+=("$source"); done < <(find "$ROOT/src" -name '*.java' -print0)
+  while IFS= read -r -d '' source; do SOURCES+=("$source"); done < <(find "$ROOT/../phone-audio-bridge/src" -name '*.java' -print0)
+fi
+"$JAVA_HOME/bin/javac" -source 17 -target 17 -Xlint:all ${SOURCE_PATH[@]+"${SOURCE_PATH[@]}"} -classpath "$CLASSPATH" -d "$CLASSES" "${SOURCES[@]}"
 
 sh "$ROOT/verify-io-api.sh" "$CLASSES"
 
 CLASSES_ARGS=()
 while IFS= read -r -d '' class_file; do CLASSES_ARGS+=("$class_file"); done < <(find "$CLASSES" -name '*.class' -print0)
+if [ "${1:-}" = --personal ]; then
+  # AndroidX annotations are compile-time only.
+  SHIZUKU_JARS=("$DEPS"/shizuku-{api,aidl,shared,provider}.jar "$CRYPTO_JAR")
+fi
 "$BUILD_TOOLS/d8" --lib "$ANDROID_JAR" --min-api 29 --output "$DEX" "${CLASSES_ARGS[@]}" "${SHIZUKU_JARS[@]}"
 COMPILED_RES="$OUT/compiled-res.zip"
-"$BUILD_TOOLS/aapt2" compile --dir "$ROOT/res" -o "$COMPILED_RES"
+"$BUILD_TOOLS/aapt2" compile --dir "$RES" -o "$COMPILED_RES"
 MANIFEST="$OUT/AndroidManifest.xml"
 if [ "$BUILD_VARIANT" = release ]; then
   sed 's/android:debuggable="true"/android:debuggable="false"/' \

@@ -14,39 +14,31 @@ struct AirSIMFirstConnectionView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 24) {
-                    Image(systemName: "iphone.radiowaves.left.and.right")
-                        .font(.system(size: 42, weight: .medium))
-                        .foregroundStyle(.blue)
-                        .frame(width: 76, height: 76)
-                        .background(.blue.opacity(0.1), in: RoundedRectangle(cornerRadius: 22))
-
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("连接安卓手机")
+                        Text(L10n.t("连接安卓手机"))
                             .font(.largeTitle.bold())
-                        Text("AirSIM 可通过 VoWLAN、蓝牙或云端 Relay 独立连接 Android 手机。")
+                        Text(L10n.t("选择连接方式后，在安卓端开启一次性配对。"))
                             .foregroundStyle(.secondary)
                     }
 
                     VStack(alignment: .leading, spacing: 18) {
-                        Label("在 Android 手机启动 AirSIM 和音频桥", systemImage: "1.circle.fill")
-                        Label(selectedMode == .bluetooth ? "打开两台设备的蓝牙" : "按所选模式准备网络或蓝牙", systemImage: "2.circle.fill")
-                        Label("核对配对安全码并完成认证", systemImage: "3.circle.fill")
+                        Label(L10n.t("开启安卓端 AirSIM 和音频桥"), systemImage: "1.circle.fill")
+                        Label(L10n.t(selectedMode == .bluetooth ? "打开两台设备的蓝牙" : "按所选模式准备网络或蓝牙"), systemImage: "2.circle.fill")
+                        Label(L10n.t("核对配对安全码并完成认证"), systemImage: "3.circle.fill")
                     }
                     .font(.body.weight(.medium))
-                    .padding(20)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 24))
 
                     NavigationLink {
                         AndroidStandaloneDownloadView(updates: appUpdates)
                     } label: {
-                        Label("下载安卓端 · Standalone", systemImage: "arrow.down.circle")
+                        Label(L10n.t("下载安卓端 · Standalone"), systemImage: "arrow.down.circle")
                     }
                     .accessibilityIdentifier("firstConnection.androidDownload")
 
-                    Picker("连接模式", selection: $connectionModeRaw) {
+                    Picker(L10n.t("连接模式"), selection: $connectionModeRaw) {
                         ForEach(AirSIMConnectionMode.allCases) { mode in
-                            Text(mode.title).tag(mode.rawValue)
+                            Text(L10n.t(mode.title)).tag(mode.rawValue)
                         }
                     }
                     .pickerStyle(.menu)
@@ -60,7 +52,7 @@ struct AirSIMFirstConnectionView: View {
 
                     Spacer()
 
-                    Button("开始配对", systemImage: "lock.shield") {
+                    Button(L10n.t("开始配对"), systemImage: "lock.shield") {
                         showingPairing = true
                     }
                     .buttonStyle(.borderedProminent)
@@ -68,11 +60,11 @@ struct AirSIMFirstConnectionView: View {
                     .frame(maxWidth: .infinity)
 
                     if selectedMode == .localDual {
-                        NavigationLink("添加蓝牙设备") { VoBLEPairingView().environmentObject(model) }
+                        NavigationLink(L10n.t("添加蓝牙设备")) { VoBLEPairingView().environmentObject(model) }
                             .frame(maxWidth: .infinity)
                     }
 
-                    Button("稍后在设置中配对") { completed = true }
+                    Button(L10n.t("稍后在设备页配对")) { completed = true }
                         .frame(maxWidth: .infinity)
                 }
                 .padding(24)
@@ -200,7 +192,7 @@ private struct PureLocalSlideControl: View {
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title).font(.body.weight(.semibold))
-                    Text(statusText).font(.caption).foregroundStyle(.secondary)
+                    Text(L10n.t(statusText)).font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 8)
                 if busy { ProgressView().controlSize(.small) }
@@ -406,7 +398,7 @@ private struct RemoteDirectSettingsView: View {
 
 /// Typed navigation keeps drafts in the settings owner while details come and go.
 enum AirSIMSettingsPage: Hashable, Identifiable {
-    case home, local, connections, mode, add, pairAuto, pairManual, pairDomain
+    case devices, home, local, connections, mode, add, pairAuto, pairManual, pairDomain
     case device(String), deviceInfo(String)
     case status, network, prefixes, bluetooth, bluetoothPair, bluetoothStatus, relay, tls, tlsGuide
     case calls, background, forwarding, widgets, order, widgetGuide, islandGuide
@@ -422,7 +414,8 @@ enum AirSIMSettingsPage: Hashable, Identifiable {
     }
     var title: String {
         switch self {
-        case .home: return "设置"
+        case .devices: return "设备"
+        case .home: return "高级设置"
         case .local: return "纯本地模式"
         case .connections: return "连接与设备"
         case .mode: return "通话连接方式"
@@ -471,12 +464,11 @@ enum AirSIMSettingsPolicy {
         !callBusy && !(pureLocal && mode == .cloud)
     }
 
-    /// Accept existing self-hosted HTTP deployments as well as HTTPS. Never
-    /// silently replace invalid input with the maintainer's default Relay.
+    /// Malformed private addresses never select another server.
     static func validRelayURL(_ input: String) -> String? {
         let value = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URLComponents(string: value),
-              ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+              url.scheme?.lowercased() == "https",
               let host = url.host, !host.isEmpty,
               !host.contains(where: { $0.isWhitespace }),
               url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
@@ -489,10 +481,6 @@ enum AirSIMSettingsPolicy {
 /// Only visible home values participate in diffing. PCM counters, history updates
 /// and unrelated AppModel publications do not invalidate the scrolling sections.
 struct AirSIMSettingsHomeSnapshot: Equatable {
-    let deviceID: String?
-    let deviceName: String
-    let connectionDetail: String
-    var battery: AndroidBatteryReading? = nil
     let modeTitle: String
     let version: String
     let pureLocalEnabled: Bool
@@ -528,8 +516,8 @@ private struct AirSIMSettingsLink: View {
         NavigationLink(value: page) {
             Label {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(page.title).foregroundStyle(.primary)
-                    if let detail { Text(detail).font(.caption).foregroundStyle(.secondary) }
+                    Text(L10n.t(page.title)).foregroundStyle(.primary)
+                    if let detail { Text(L10n.t(detail)).font(.caption).foregroundStyle(.secondary) }
                 }
             } icon: {
                 Image(systemName: icon).foregroundStyle(.blue).frame(width: 26)
@@ -561,28 +549,12 @@ private struct AirSIMSettingsHomeContent: View, Equatable {
                     busy: snapshot.pureLocalBusy, blockedByCall: snapshot.callBusy) { current in
                     requestedPureLocalMode = !current
                 }
-                NavigationLink("了解纯本地模式", value: AirSIMSettingsPage.local)
+                NavigationLink(L10n.t("了解纯本地模式"), value: AirSIMSettingsPage.local)
                     .font(.footnote)
                 if let error = snapshot.pureLocalError { Text(error).font(.footnote).foregroundStyle(.red) }
             }
             Section {
-                if let deviceID = snapshot.deviceID {
-                    NavigationLink(value: AirSIMSettingsPage.device(deviceID)) {
-                        Label {
-                            VStack(alignment: .leading, spacing: 5) {
-                                Text(snapshot.deviceName).font(.headline)
-                                Text(snapshot.connectionDetail)
-                                    .font(.subheadline).foregroundStyle(.secondary)
-                                AndroidDeviceBatteryLabel(reading: snapshot.battery).font(.caption)
-                            }
-                        } icon: { Image(systemName: "iphone.radiowaves.left.and.right").foregroundStyle(.blue) }
-                        .padding(.vertical, 6)
-                    }
-                } else {
-                    link(.add, "iphone.badge.plus", detail: "连接你的安卓手机或 U30 Air")
-                }
-            }
-            Section {
+                link(.relay, "cloud")
                 link(.connections, "antenna.radiowaves.left.and.right", detail: snapshot.modeTitle)
                 link(.calls, "phone", detail: "来电通知、短信与转发")
                 link(.widgets, "rectangle.on.rectangle", detail: "桌面与锁屏展示")
@@ -624,13 +596,15 @@ struct AirSIMSettingsView: View {
     private var liveActivityNumberPrivacyEnabled = true
     @AppStorage(LiveActivitySIMSignalPreference.key, store: LiveActivitySIMNumberPreference.defaults)
     private var liveActivitySIMSignalsEnabled = true
-    @AppStorage(SMSVerificationCodeClipboard.enabledKey) private var autoCopySMSCode = true
-    @AppStorage(FeedbackUploader.descriptionKey) private var feedbackDescription = ""
-    @AppStorage(FeedbackUploader.remarkKey) private var feedbackRemark = ""
+    @AppStorage(SMSVerificationCodeClipboard.enabledKey) private var autoCopySMSCode = false
+    @State private var smsPreviews: Bool?
+    @State private var failedPreviewChoice: Bool?
+    @State private var feedbackDescription = UserDefaults.standard.local.string(forKey: FeedbackUploader.descriptionKey) ?? ""
+    @State private var feedbackRemark = UserDefaults.standard.local.string(forKey: FeedbackUploader.remarkKey) ?? ""
     @State private var feedbackUploadStatus = ""
     @State private var feedbackUploading = false
     @State private var relayURL = RelayConfiguration.effectiveURL(
-        stored: UserDefaults.standard.string(forKey: "airsim.push-relay-url"),
+        stored: UserDefaults.standard.local.string(forKey: "airsim.push-relay-url"),
         buildSetting: Bundle.main.object(forInfoDictionaryKey: "AirSIMPushRelayURL") as? String,
         bundleID: Bundle.main.bundleIdentifier
     )
@@ -659,23 +633,31 @@ struct AirSIMSettingsView: View {
     }
 
     @State private var path: [AirSIMSettingsPage] = []
+    @State private var reconnecting = false
+    @State private var reconnectResult: String?
     @State private var localCheckRunning = false
     @State private var localCheckDate: Date?
     @State private var localCheckStatus: String?
     @State private var notificationPermission = "正在读取"
     @State private var relaySaving = false
+    @State private var probingRelay = false
+    @State private var probeResult: String?
+    @State private var copyResult: String?
     @State private var selfTestCopied = false
 
     var body: some View {
         NavigationStack(path: $path) {
-            settingsForm(.home)
+            settingsForm(.devices)
                 .navigationDestination(for: AirSIMSettingsPage.self) { page in
                     destination(page)
                 }
         }
         // Keep lifecycle ownership outside the root Form: pushing a detail must
         // not cancel a diagnostic or discard the user's pending update result.
-        .task { await model.refreshPairedDeviceInformation() }
+        .task {
+            await readNotificationPermission()
+            await model.refreshPairedDeviceInformation()
+        }
         .fullScreenCover(item: $appUpdatePresentation, onDismiss: presentManualAppUpdateIfIdle) { presentation in
             AppUpdateSheet(presentation: presentation, updates: appUpdates)
         }
@@ -758,8 +740,8 @@ struct AirSIMSettingsView: View {
             .settingsSoftScrollEdge()
             .scrollDismissesKeyboard(.interactively)
 
-            .navigationTitle(page.title)
-            .navigationBarTitleDisplayMode(page == .home ? .large : .inline)
+            .navigationTitle(L10n.t(page.title))
+            .navigationBarTitleDisplayMode(page == .devices ? .large : .inline)
             .accessibilityIdentifier("settings.page.\(page.id)")
             .toolbar {
                 ToolbarItemGroup(placement: .keyboard) {
@@ -776,6 +758,7 @@ struct AirSIMSettingsView: View {
     @ViewBuilder
     private func pageContent(_ page: AirSIMSettingsPage) -> some View {
         switch page {
+        case .devices: devicesContent
         case .home:
             EmptyView() // The home Form owns its value-based update boundary.
         case .local:
@@ -783,7 +766,7 @@ struct AirSIMSettingsView: View {
             Section("开启后") {
                 Label("仅通过 VoWLAN、蓝牙或 VPN 直连", systemImage: "checkmark.shield")
                 Label("阻止 AirSIM 云端通知、Relay 与反馈上传", systemImage: "cloud.slash")
-                Text("本地链路不可用时不会回退到 Relay。GitHub 版本检查不受影响，安卓第三方通知转发仍由其独立设置控制。")
+                Text("本地链路不可用时不会回退到 Relay。仅手动检查版本时访问 GitHub，安卓第三方通知转发仍由其独立设置控制。")
                 Text("安卓离线时不能确认跨端策略已同步，重连后请核对安卓状态。")
             }
         case .connections:
@@ -800,7 +783,7 @@ struct AirSIMSettingsView: View {
                         HStack(alignment: .top, spacing: 12) {
                             Image(systemName: modeIcon(mode)).frame(width: 24).foregroundStyle(.blue)
                             VStack(alignment: .leading, spacing: 4) {
-                                Text(mode.title).foregroundStyle(.primary)
+                                Text(L10n.t(mode.title)).foregroundStyle(.primary)
                                 Text(mode.detail).font(.caption).foregroundStyle(.secondary)
                             }
                             Spacer(minLength: 4)
@@ -818,7 +801,7 @@ struct AirSIMSettingsView: View {
             cloudAudioBufferSection
         case .add:
             Section {
-                Text("先在安卓 AirSIM 打开一次性配对窗口，再选择连接方式。")
+                Text(L10n.t("先在安卓 AirSIM 打开一次性配对窗口，再选择连接方式。"))
                 link(.pairAuto, "wifi", detail: "同一 Wi-Fi 或安卓热点")
                 link(.pairManual, "network", detail: "手动 IP、Tailscale 或其他 VPN")
                 link(.bluetoothPair, "wave.3.right", detail: "在两端核对安全码")
@@ -891,10 +874,10 @@ struct AirSIMSettingsView: View {
             } else { deviceOrderSection }
         case .preferences:
             Section {
-                Picker("主题", selection: $settings.theme) {
+                Picker(L10n.t("主题"), selection: $settings.theme) {
                     ForEach(AppTheme.allCases) { theme in Text(theme.title).tag(theme) }
                 }
-                Picker("外观", selection: $settings.appearance) {
+                Picker(L10n.t("外观"), selection: $settings.appearance) {
                     ForEach(AppAppearance.allCases) { Text($0.title).tag($0) }
                 }
             }
@@ -938,9 +921,9 @@ struct AirSIMSettingsView: View {
             Section { link(.feedbackPreview, "hand.raised") }
         case .feedbackPreview:
             Section("手动上传的范围") {
-                Text("上传应用与系统版本、设备型号、连接状态、诊断记录及可读取的安卓日志。")
+                Text("上传应用和系统版本、设备类型、连接模式、音频启动阶段与崩溃计数。")
                 Text("不会录制或上传通话音频。请勿在描述和备注中粘贴密码、验证码、配对密钥或其他个人信息。")
-                Text("日志处理与原始 TXT 导出是不同流程；原始导出请先检查内容，再分享。")
+                Text("描述和备注会原样提交给私有服务。日志导出需单独操作。")
             }
             Section("你的文字") {
                 Text(feedbackDescription.isEmpty ? "未填写描述" : feedbackDescription).textSelection(.enabled)
@@ -968,7 +951,7 @@ struct AirSIMSettingsView: View {
             Section { Text("不要把后台保活或实时活动当作强制退出 App 后必定收到来电的保证。") }
         case .accessibility:
             Section {
-                Picker("语言", selection: $settings.language) {
+                Picker(L10n.t("语言"), selection: $settings.language) {
                     ForEach(AppLanguage.allCases) { Text($0.title).tag($0) }
                 }
             }
@@ -977,13 +960,86 @@ struct AirSIMSettingsView: View {
         }
     }
 
-    private var homeSnapshot: AirSIMSettingsHomeSnapshot {
+    @ViewBuilder
+    private var devicesContent: some View {
         let devices = model.pairedDeviceHistory
-        let device = devices.first(where: \.isCurrent) ?? devices.first
-        let connection = model.connectionModePresentation
-        return AirSIMSettingsHomeSnapshot(deviceID: device?.id,
-            deviceName: device?.deviceName ?? "", connectionDetail: connection.status + " · " + connection.title,
-            battery: device.flatMap { model.androidBattery(for: $0.id) },
+        if devices.isEmpty {
+            Section {
+                Text(L10n.t("暂无配对设备")).foregroundStyle(.secondary)
+                link(.add, "plus.circle")
+            }
+        } else {
+            ForEach(devices) { device in
+                Section {
+                    NavigationLink(value: AirSIMSettingsPage.device(device.id)) {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(device.deviceName).font(.headline)
+                            Text(connectionLabel(device))
+                                .font(.subheadline).foregroundStyle(.secondary)
+                        }
+                        .padding(.vertical, 4)
+                    }
+                    if device.isReachable, let battery = model.androidBattery(for: device.id) {
+                        LabeledContent(L10n.t("电量")) { AndroidDeviceBatteryLabel(reading: battery) }
+                    }
+                    let slots = model.simSlots(for: device.id)
+                    ForEach(AndroidSIMSlot.signalSummaries(slots)) { sim in
+                        LabeledContent {
+                            if device.isReachable, let level = sim.signal?.freshLevel(at: Date()) {
+                                Text(String(format: L10n.t("信号 %d / 4"), level)).monospacedDigit()
+                            } else { Text(L10n.t("信号未知")) }
+                        } label: {
+                            Text([L10n.t(sim.title), sim.carrierName].compactMap { $0 }.joined(separator: " · "))
+                        }
+                        .font(.subheadline)
+                    }
+                    if slots.isEmpty && device.isReachable {
+                        Text(L10n.t("尚未获取 SIM 信息")).font(.subheadline).foregroundStyle(.secondary)
+                    }
+                    if PairingSMSStatus.writeFailed(device.id) {
+                        Label(L10n.t("短信密钥保存失败，请重新云端配对"), systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(.orange)
+                    }
+                }
+            }
+            Section {
+                link(.add, "plus.circle")
+                Button {
+                    reconnecting = true
+                    reconnectResult = nil
+                    Task {
+                        defer { reconnecting = false }
+                        await model.reconnectPairedDevices()
+                        let remaining = model.pairedDeviceHistory.filter { !$0.isReachable }
+                        reconnectResult = remaining.isEmpty ? L10n.t("已连接") : L10n.t("仍有设备离线，请检查网络或蓝牙")
+                    }
+                } label: {
+                    Label(L10n.t(reconnecting ? "正在重连" : "重新连接"), systemImage: "arrow.clockwise")
+                }
+                .disabled(reconnecting || updateCallBusy)
+                .accessibilityIdentifier("devices.reconnect")
+                if let reconnectResult { Text(reconnectResult).font(.footnote).foregroundStyle(.secondary) }
+            }
+        }
+        Section {
+            if notificationPermission == "未允许" {
+                link(.permissions, "bell.slash", detail: "通知已关闭，可能错过来电与短信")
+            }
+            link(.home, "gearshape")
+        }
+    }
+
+    private func connectionLabel(_ device: AndroidAgentPresentation) -> String {
+        guard device.isReachable else { return L10n.t("离线") }
+        let transports = [device.vowlanOnline ? L10n.t("局域网") : nil,
+                          device.bluetoothOnline ? L10n.t("蓝牙") : nil,
+                          device.cloudOnline ? L10n.t("云端") : nil].compactMap { $0 }
+        let onlyCloud = !device.vowlanOnline && !device.bluetoothOnline
+        return ([L10n.t(onlyCloud ? "上次在线" : "在线")] + transports).joined(separator: " · ")
+    }
+
+    private var homeSnapshot: AirSIMSettingsHomeSnapshot {
+        AirSIMSettingsHomeSnapshot(
             modeTitle: selectedMode.title, version: AppInformation.version,
             pureLocalEnabled: pureLocalEnabled, pureLocalBusy: pureLocalBusy,
             callBusy: updateCallBusy, pureLocalError: pureLocalError,
@@ -1028,6 +1084,7 @@ struct AirSIMSettingsView: View {
                 LabeledContent("蓝牙", value: device.bluetoothOnline ? "在线" : "未连接")
                 LabeledContent("云端", value: device.cloudOnline ? "在线" : "尚未确认在线")
             }
+            Section("端到端加密") { VoiceVerificationView(agentID: id).id(id) }
             Section { link(.deviceInfo(id), "info.circle"); link(.diagnostics, "stethoscope") }
             Section {
                 Button("忘记此设备", role: .destructive) { deviceDeletionError = nil; deletingDevice = device }
@@ -1075,15 +1132,54 @@ struct AirSIMSettingsView: View {
     private var relaySections: some View {
         Group {
             Section {
-                LabeledContent("云端通话", value: pureLocalEnabled ? "纯本地已阻止" : runtimePolicy.startsCloud ? "当前模式启用" : "当前未使用")
+                LabeledContent(L10n.t("云端通话"), value: pureLocalEnabled ? L10n.t("纯本地已阻止") : L10n.t(runtimePolicy.startsCloud ? "当前模式启用" : "当前未使用"))
                 TextField("https://relay.example.com", text: $relayURL)
                     .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
                     .accessibilityIdentifier("settings.relayURL")
-                Button(relaySaving ? "正在保存…" : "保存 Relay 地址") { saveRelay() }
+                    .onChange(of: relayURL) { _ in probeResult = nil }
+                Button(L10n.t("测试连接")) {
+                    let address = relayURL
+                    probingRelay = true
+                    probeResult = nil
+                    Task {
+                        defer { probingRelay = false }
+                        let version = try? await VoIPPushController.shared.probeRelay(address)
+                        guard address == relayURL, !pureLocalEnabled else { return }
+                        probeResult = version.map { L10n.t("服务器可达") + " · " + $0 }
+                            ?? L10n.t("连接失败，请核对地址和证书")
+                    }
+                }
+                .accessibilityIdentifier("relay.probe")
+                .disabled(probingRelay || pureLocalEnabled || relayURL.isEmpty)
+                if probingRelay { ProgressView() }
+                if let probeResult, !pureLocalEnabled {
+                    Text(probeResult).font(.subheadline).accessibilityIdentifier("relay.result")
+                }
+                Button(L10n.t(relaySaving ? "正在保存…" : "保存 Relay 地址")) { saveRelay() }
                     .disabled(pureLocalEnabled || updateCallBusy || relaySaving)
                 if let message { Text(message).font(.footnote).foregroundStyle(.secondary) }
             } footer: {
                 Text(pureLocalEnabled ? "纯本地模式已阻止 Relay，请先关闭纯本地模式。" : "保存地址与设备注册是不同步骤。当前未使用云端通话，也可手动自检。")
+            }
+            Section {
+                Button(L10n.t("复制本机设备标识")) {
+                    guard let id = VoIPPushController.registrationDeviceID() else {
+                        copyResult = L10n.t("请解锁设备后重试")
+                        return
+                    }
+                    UIPasteboard.general.setItems([["public.utf8-plain-text": id]],
+                        options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(60)])
+                    copyResult = L10n.t("已复制，有效期一分钟")
+                }
+                .accessibilityIdentifier("relay.copyID")
+                if let copyResult { Text(copyResult).font(.footnote) }
+            } footer: {
+                Text(L10n.t("用于私有服务器准入。仅复制标识，不包含密钥或令牌。"))
+            }
+            Section {
+                Label(L10n.t("云端发信仅用端到端加密"), systemImage: "lock.shield")
+            } footer: {
+                Text(L10n.t("两端需核对语音指纹。安卓按所选 SIM 发送普通短信，运营商段不加密。"))
             }
             cloudAudioBufferSection
             Section { link(.cloudCheck, "stethoscope") }
@@ -1094,7 +1190,7 @@ struct AirSIMSettingsView: View {
         Section {
             Picker("音频缓冲", selection: $cloudAudioBufferMode) {
                 ForEach(CloudAudioBufferMode.allCases, id: \.rawValue) { mode in
-                    Text(mode.title).tag(mode.rawValue)
+                    Text(L10n.t(mode.title)).tag(mode.rawValue)
                 }
             }
             .accessibilityIdentifier("settings.cloudAudioBufferMode")
@@ -1159,7 +1255,7 @@ struct AirSIMSettingsView: View {
     private func saveRelay() {
         guard !pureLocalEnabled, !updateCallBusy, !relaySaving else { return }
         guard let value = AirSIMSettingsPolicy.validRelayURL(relayURL) else {
-            message = "请输入完整的 http:// 或 https:// 地址，不包含账号、密码、查询参数或片段。"
+            message = "请输入完整的 HTTPS 地址，不包含账号、密码、查询参数或片段。"
             return
         }
         relaySaving = true
@@ -1436,7 +1532,7 @@ struct AirSIMSettingsView: View {
                         }
                     }
                     Button {
-                        UIPasteboard.general.string = report.copyText
+                        PersonalClipboard.copy(report.copyText)
                         selfTestCopied = true
                     } label: {
                         Label(selfTestCopied ? "已复制自检结果" : "复制自检结果", systemImage: "doc.on.doc")
@@ -1453,10 +1549,35 @@ struct AirSIMSettingsView: View {
         }
     }
 
+    private func savePreviewChoice(_ value: Bool) {
+        failedPreviewChoice = SMSPreviewPreference.set(value) ? nil : value
+        smsPreviews = SMSPreviewPreference.current
+    }
+
     private var smsSection: some View {
         Section("短信") {
+            Toggle("在通知中显示短信发件人和正文", isOn: Binding(
+                get: { smsPreviews == true },
+                set: savePreviewChoice
+            ))
+            .accessibilityIdentifier("settings.smsPreviews")
+            .onAppear { smsPreviews = SMSPreviewPreference.current }
+            .onChange(of: updateScenePhase) { phase in
+                if phase == .active { smsPreviews = SMSPreviewPreference.current }
+            }
+            if let choice = failedPreviewChoice {
+                Text("未能保存通知设置，请解锁后重试").foregroundStyle(.secondary)
+                Button(choice ? "重试开启预览" : "重试关闭预览") { savePreviewChoice(choice) }
+            } else if smsPreviews == nil {
+                Text("暂时无法读取通知设置，已隐藏短信预览。请解锁后重试。").foregroundStyle(.secondary)
+                Button("保存为关闭") { savePreviewChoice(false) }
+            } else {
+                Text("本机默认开启。关闭后，新短信通知将隐藏发件人和正文。锁屏显示仍取决于系统的“显示预览”设置。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
             Toggle("自动复制验证码到剪贴板", isOn: $autoCopySMSCode)
-            Text("收到新验证码短信后自动复制，便于系统键盘显示粘贴建议。会覆盖当前剪贴板内容，可随时关闭。")
+            Text("收到新验证码短信后自动复制，便于系统键盘显示粘贴建议。仅限本机，60 秒后过期。")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
         }
@@ -1498,12 +1619,14 @@ struct AirSIMSettingsView: View {
     private var feedbackSection: some View {
         Section("反馈") {
             TextField("用户描述（可选）", text: $feedbackDescription, axis: .vertical)
+                .onChange(of: feedbackDescription) { _ = UserDefaults.standard.local.set($0, forKey: FeedbackUploader.descriptionKey) }
                 .accessibilityIdentifier("settings.feedbackDescription")
                 .lineLimit(2...4)
                 .focused($feedbackFocusedField, equals: .description)
                 .submitLabel(.done)
                 .onSubmit { feedbackFocusedField = nil }
             TextField("备注（可选）", text: $feedbackRemark, axis: .vertical)
+                .onChange(of: feedbackRemark) { _ = UserDefaults.standard.local.set($0, forKey: FeedbackUploader.remarkKey) }
                 .lineLimit(2...4)
                 .focused($feedbackFocusedField, equals: .remark)
                 .submitLabel(.done)
@@ -1601,7 +1724,7 @@ struct AirSIMSettingsView: View {
         selfTestReport = .initial
         selfTestTask = Task { @MainActor in
             let report = await VoIPPushController.shared.runCloudSelfTest(selectedSIM: { agentID in
-                UserDefaults.standard.string(forKey: "airsim.sim-account.\(agentID)")
+                UserDefaults.standard.local.string(forKey: "airsim.sim-account.\(agentID)")
             }, onStatus: { status in
                 guard !Task.isCancelled else { return }
                 model.acceptCloudDiagnosticStatus(status)
@@ -1768,7 +1891,7 @@ enum NotificationForwardingStore {
     static let key = "airsim.notification-forwarding"
 
     static func load(defaults: UserDefaults = .standard) -> NotificationForwardingConfig {
-        guard let data = defaults.data(forKey: key),
+        guard let data = defaults.local.data(forKey: key),
               let value = try? JSONDecoder().decode(NotificationForwardingConfig.self, from: data) else {
             return NotificationForwardingConfig()
         }
@@ -1777,7 +1900,7 @@ enum NotificationForwardingStore {
 
     static func save(_ value: NotificationForwardingConfig, defaults: UserDefaults = .standard) {
         guard let data = try? JSONEncoder().encode(value) else { return }
-        defaults.set(data, forKey: key)
+        defaults.local.set(data, forKey: key)
     }
 }
 
@@ -1790,7 +1913,7 @@ struct NotificationForwardingView: View {
         Form {
             Section {
                 Toggle("启用通知转发", isOn: $config.enabled)
-                Text("配置随下一次配对发送给 Android。Android 直接发送 Webhook，不依赖 Relay、APNs 或 iPhone 是否运行。")
+                Text("自用版不会向 Android 同步 Webhook 配置，也不会向第三方转发通知。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
@@ -1958,7 +2081,6 @@ final class FeedbackUploader {
     static let shared = FeedbackUploader()
     static let descriptionKey = "airsim.feedback-description"
     static let remarkKey = "airsim.feedback-remark"
-    private static let endpoint = URL(string: "https://airsim-push.remotepilot.site/v1/feedback")!
 
     private init() {}
 
@@ -1969,69 +2091,7 @@ final class FeedbackUploader {
         guard Self.permitsUpload(trigger: trigger) else { return "自动反馈上传已关闭，请手动上传" }
         guard !RelayEgressGate.shared.isBlocked else { return "纯本地模式已开启，反馈上传已关闭" }
 
-        let snapshot: AgentFeedbackSnapshot?
-        if let api {
-            snapshot = try? await api.feedbackSnapshot()
-        } else {
-            snapshot = nil
-        }
-        let trace = await AgentVerboseTraceRecorder.shared.exportText(agentEvents: [])
-        // Keep the newest Android rows; a prefix loses the call/crash window that
-        // triggered this feedback.
-        let androidLog = String((snapshot?.bridgeLog ?? "").suffix(400_000))
-        let pcm = Self.pcm(from: androidLog)
-        let audio = Self.audioDiagnostics(trace: trace, snapshot: snapshot)
-        let mode = ConnectionModePreference.selected()
-        let modeValue: String
-        switch mode {
-        case .vowlan, .localDual: modeValue = "vowlan"
-        case .bluetooth: modeValue = "voble"
-        case .cloud: modeValue = "cloud"
-        case .automatic: modeValue = "auto"
-        }
-        let device = UIDevice.current
-        let body: [String: Any] = [
-            "feedback_id": UUID().uuidString,
-            "trigger": trigger,
-            "platform": snapshot == nil ? "iOS" : "Both",
-            "app_version": AppInformation.version,
-            "ios_version": device.systemVersion,
-            "iphone_model": device.model,
-            "android_model": snapshot?.model ?? "",
-            "android_sdk": snapshot?.sdk ?? 0,
-            "connection_mode": modeValue,
-            "route": mode.title,
-            "relay_status": "unknown",
-            "pcm": pcm,
-            "audio": audio,
-            "crash": CrashDiagnosticsStore.shared.recent(),
-            "error_summary": "",
-            "description": UserDefaults.standard.string(forKey: Self.descriptionKey) ?? "",
-            "remark": UserDefaults.standard.string(forKey: Self.remarkKey) ?? "",
-            "ios_trace": String(trace.prefix(250_000)),
-            "android_log": androidLog,
-        ]
-        guard let data = try? JSONSerialization.data(withJSONObject: body) else {
-            return "反馈数据生成失败"
-        }
-        var request = URLRequest(url: Self.endpoint)
-        request.httpMethod = "POST"
-        request.timeoutInterval = 25
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = data
-        do {
-            let (responseData, response) = try await RelayEgressGate.shared.send(request)
-            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-                return "上传失败（HTTP \( (response as? HTTPURLResponse)?.statusCode ?? 0)）"
-            }
-            if let object = try? JSONSerialization.jsonObject(with: responseData) as? [String: Any],
-               let url = object["url"] as? String, !url.isEmpty {
-                return "已上传：\(url)"
-            }
-            return "已上传到 Notion"
-        } catch {
-            return "上传失败：\(error.localizedDescription)"
-        }
+        return "自用版不上传反馈或诊断日志"
     }
 
     private static func audioDiagnostics(trace: String, snapshot: AgentFeedbackSnapshot?) -> [String: Any] {

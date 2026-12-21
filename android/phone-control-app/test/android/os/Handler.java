@@ -2,11 +2,12 @@ package android.os;
 
 public final class Handler {
     public Handler(Looper looper) {}
-    // This synchronous test looper has no pending callbacks after post/postDelayed returns.
+    // Synchronous by default. Cloud call tests can hold one queued Telecom callback.
+    public static volatile java.util.concurrent.Executor dispatcher = Runnable::run;
     public void removeCallbacks(Runnable action) {}
 
     public boolean post(Runnable action) {
-        action.run();
+        dispatcher.execute(action);
         return true;
     }
 

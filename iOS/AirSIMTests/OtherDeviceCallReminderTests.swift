@@ -1,4 +1,5 @@
 import XCTest
+import CryptoKit
 import CallKit
 import SwiftUI
 import UIKit
@@ -661,6 +662,30 @@ private final class FilteredIncomingHandler: CallKitActionHandling {
     func callKitCallDidEnd() { ends += 1 }
 }
 
+/// Unsigned simulator tests inject only Keychain I/O. Replay window logic is production.
+@MainActor
+private final class RingStore {
+    var data: Data?
+    func claim(_ id: String) -> Bool {
+        guard let next = VoiceKeyStore.updatedRings(data,claiming:id) else { return false }
+        data = next
+        return true
+    }
+}
+
+private func sealPush(_ input: [AnyHashable:Any]) throws -> ([String:Any], VoiceBinding) {
+    var value = try XCTUnwrap(input as? [String:Any])
+    let agent = try XCTUnwrap(value["agent_id"] as? String)
+    let uuid = try XCTUnwrap(value["call_uuid"] as? String).lowercased()
+    value["call_uuid"] = uuid
+    value["call_secret"] = String(repeating:"a", count:40)
+    var key = VoiceBinding(deviceID:"phone",agentID:agent,relay:"https://relay.example",root:SymmetricKey(size:.bits256))
+    key.verified = true
+    let channel = try key.cloud()
+    let id = channel.alias("wake",uuid+"/incoming_call/")
+    return (["id":id,"box":try channel.seal("ring",id,value)],key)
+}
+
 @MainActor
 final class CallKitIncomingFilterTests: XCTestCase {
     private func incoming(_ id: String = "filtered") -> IncomingVoIPCall {
@@ -774,7 +799,7 @@ final class CallKitIncomingFilterTests: XCTestCase {
         XCTAssertEqual(handler.backendEnds, 0)
     }
 
-    func testFilteredVoIPDeliveryStillReportsAndCompletesExactlyOnce() async {
+    func testFilteredVoIPDeliveryStillReportsAndCompletesExactlyOnce() async throws {
         let keys = [CloudSignalingPreference.key, RelayEgressGate.persistenceKey]
         let saved = keys.map { UserDefaults.standard.object(forKey: $0) }
         UserDefaults.standard.set(true, forKey: keys[0]); UserDefaults.standard.set(false, forKey: keys[1])
@@ -788,14 +813,16 @@ final class CallKitIncomingFilterTests: XCTestCase {
         let payload: [AnyHashable: Any] = ["event": "incoming_call", "call_id": call.callID,
             "call_uuid": call.uuid.uuidString, "agent_id": "A", "expires_at": Date().addingTimeInterval(60).timeIntervalSince1970]
         var reports = 0, ends = 0, completions = 0
+        let store = RingStore()
+        let (wire,key) = try sealPush(payload)
         let completed = expectation(description: "push completed")
-        controller.receiveVoIPPush(payload, systemReport: { _, _, done in
+        controller.receiveVoIPPush(wire, bindings:[key], reserve:store.claim, systemReport: { _, _, done in
             reports += 1; done(error); done(error)
         }, systemEnd: { _ in ends += 1 }, completion: { completions += 1; completed.fulfill() })
         XCTAssertEqual(reports, 1, "PushKit must report before returning even in Focus")
         await fulfillment(of: [completed], timeout: 2)
         let repeatDone = expectation(description: "repeat push completed")
-        controller.receiveVoIPPush(payload, systemReport: { _, _, done in reports += 1; done(error) },
+        controller.receiveVoIPPush(wire, bindings:[key], reserve:store.claim, systemReport: { _, _, done in reports += 1; done(error) },
             systemEnd: { _ in ends += 1 }, completion: { completions += 1; repeatDone.fulfill() })
         await fulfillment(of: [repeatDone], timeout: 2)
         XCTAssertEqual(reports, 2); XCTAssertEqual(completions, 2); XCTAssertEqual(ends, 0)
@@ -944,7 +971,7 @@ final class PushKitDeliveryRegressionTests: XCTestCase {
         XCTAssertEqual(controller.currentIncomingPush?.agentID, "A")
     }
 
-    func testValidPushReportsSynchronouslyAndDuplicateNeverEndsCurrentCall() async {
+    func testValidPushReportsSynchronouslyAndDuplicateNeverEndsCurrentCall() async throws {
         let keys = [CloudSignalingPreference.key, RelayEgressGate.persistenceKey]
         let saved = keys.map { UserDefaults.standard.object(forKey: $0) }
         UserDefaults.standard.set(true, forKey: keys[0])
@@ -954,18 +981,40 @@ final class PushKitDeliveryRegressionTests: XCTestCase {
         controller.setEnabled(true)
         defer { controller.setEnabled(false) }
         let value = payload(), uuid = UUID(uuidString: value["call_uuid"] as! String)!
+        let store = RingStore()
+        let (wire,key) = try sealPush(value)
         var reports = [UUID](), ends = [UUID]()
         let first = expectation(description: "first completion")
-        controller.receiveVoIPPush(value, systemReport: { id, _, done in reports.append(id); done(nil) },
+        controller.receiveVoIPPush(wire, bindings:[key], reserve:store.claim, systemReport: { id, _, done in reports.append(id); done(nil) },
             systemEnd: { ends.append($0) }, completion: { first.fulfill() })
         XCTAssertEqual(reports, [uuid])
         await fulfillment(of: [first], timeout: 2)
         var completions = 0
-        controller.receiveVoIPPush(value, systemReport: { id, _, done in
+        controller.receiveVoIPPush(wire, bindings:[key], reserve:store.claim, systemReport: { id, _, done in
             reports.append(id); done(NSError(domain: CXErrorDomainIncomingCall, code: 2))
         }, systemEnd: { ends.append($0) }, completion: { completions += 1 })
-        XCTAssertEqual(reports, [uuid, uuid]); XCTAssertTrue(ends.isEmpty)
+        XCTAssertEqual(reports.count,2); XCTAssertNotEqual(reports.last,uuid); XCTAssertTrue(ends.isEmpty)
         XCTAssertEqual(completions, 1); XCTAssertEqual(controller.currentSystemCallUUID, uuid)
+    }
+
+    func testRingReplayStorageUnavailableCannotAcceptOrEndRealCall() throws {
+        let keys = [CloudSignalingPreference.key, RelayEgressGate.persistenceKey]
+        let saved = keys.map { UserDefaults.standard.object(forKey: $0) }
+        UserDefaults.standard.set(true, forKey: keys[0])
+        UserDefaults.standard.set(false, forKey: keys[1])
+        defer { for (key, value) in zip(keys, saved) { UserDefaults.standard.set(value, forKey:key) } }
+        let controller = CallKitController(observesSystemCallbacks:false)
+        let uuid = UUID()
+        let (wire,key) = try sealPush(payload(uuid:uuid))
+        var reports = [UUID](), ends = [UUID]()
+        let result = controller.receiveVoIPPush(wire, bindings:[key], reserve:{ _ in false },
+             systemReport:{ id, _, done in reports.append(id); done(nil) },
+             systemEnd:{ ends.append($0) }, completion:{})
+        XCTAssertNil(result)
+        XCTAssertEqual(reports.count,1)
+        XCTAssertNotEqual(reports.first,uuid)
+        XCTAssertEqual(ends,reports)
+        XCTAssertNil(VoiceKeyStore.updatedRings(Data([0xff]),claiming:"broken"))
     }
 
     func testCloudDisabledOrPureLocalStillReportsAndRetiresLateValidPush() async {
@@ -1097,8 +1146,10 @@ final class CallKitHistoryReconciliationTests: XCTestCase {
         let controller = CallKitController(observesSystemCallbacks: false, historyStore: history)
         controller.setEnabled(true)
         let systemUUID = UUID()
-        let cloud = try IncomingVoIPCall(outgoingCallID: "outgoing-command", uuid: UUID(), number: "2025550101",
-            secret: String(repeating: "x", count: 32), mediaURL: URL(string: "wss://example.invalid/media")!, agentID: "B")
+        let cloudUUID = UUID()
+        let cloud = try IncomingVoIPCall(outgoingCallID: "outgoing-command", uuid: cloudUUID, number: "2025550101",
+            secret: String(repeating: "x", count: 32),
+            mediaURL: URL(string: "wss://example.invalid/v1/calls/\(cloudUUID.uuidString.lowercased())/connect")!, agentID: "B")
         try await controller.startOutgoingCall(number: "2025550101", intentID: systemUUID, systemStart: { _ in })
         controller.bindCloudHistory(cloud, systemUUID: systemUUID, slotIndex: 0)
         let connected = Date().addingTimeInterval(-3)

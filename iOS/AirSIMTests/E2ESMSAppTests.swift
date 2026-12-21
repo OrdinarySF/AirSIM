@@ -85,30 +85,11 @@ final class SMSNotificationReadTests: XCTestCase {
         }
     }
 
-    func testLegacyCloudPushReadSurvivesUniqueDeviceScoping() throws {
-        try withHistory { store, _ in
-            let target = try XCTUnwrap(IncomingSMSNotificationTarget.resolve(
-                userInfo: E2ESMSFixture.plaintextPush(agentID: nil), requestIdentifier: "apns", isRemote: true,
-                storedMessages: [], keyStore: MemoryE2EKeyStore()))
-            XCTAssertTrue(target.recordOpened(in: store, legacySourceAgentID: "android-A"))
-            XCTAssertNil(store.loadMessages().first?.sourceAgentID)
-            var authenticated = target.message; authenticated.sourceAgentID = "android-A"
-            XCTAssertNotNil(store.ingestMessages([authenticated], legacySourceAgentID: "android-A"))
-            XCTAssertEqual(store.loadMessages().first?.sourceAgentID, "android-A")
-            XCTAssertTrue(store.unreadMessageIDs(in: store.loadMessages()).isEmpty)
-        }
-    }
-
-    func testAmbiguousLegacyNotificationDoesNotMarkEitherDeviceCopyRead() throws {
-        try withHistory { store, _ in
-            let target = try XCTUnwrap(IncomingSMSNotificationTarget.resolve(
-                userInfo: E2ESMSFixture.plaintextPush(agentID: nil), requestIdentifier: "apns", isRemote: true,
-                storedMessages: [], keyStore: MemoryE2EKeyStore()))
-            XCTAssertTrue(target.recordOpened(in: store, legacySourceAgentID: nil))
-            var a = target.message; a.sourceAgentID = "android-A"
-            var b = target.message; b.sourceAgentID = "android-B"
-            XCTAssertNotNil(store.ingestMessages([a, b], legacySourceAgentID: nil))
-            XCTAssertEqual(store.unreadMessageIDs(in: store.loadMessages()), [a.id, b.id])
+    func testLegacyCloudPushCannotCreateOrMarkDeviceHistoryRead() {
+        for agent in [nil,"android-A","android-B"] {
+            XCTAssertNil(IncomingSMSNotificationTarget.resolve(
+                userInfo: E2ESMSFixture.plaintextPush(agentID: agent), requestIdentifier: "apns", isRemote: true,
+                storedMessages: [localMessage()], keyStore: MemoryE2EKeyStore()))
         }
     }
 
@@ -127,16 +108,16 @@ final class SMSNotificationReadTests: XCTestCase {
 final class E2ESMSAppTests: XCTestCase {
     func testTXTAdvertisesE2E() throws {
         let endpoint = NWEndpoint.hostPort(host: "192.168.49.1", port: 38000)
-        let base = ["v": "1", "session": "fixture-session",
+        let base = ["v": "2", "session": "fixture-session", "proof": Data(repeating: 2, count: 32).base64EncodedString(),
                     "key": Data(repeating: 1, count: 32).base64EncodedString(),
                     "expires": String(Int(Date().addingTimeInterval(120).timeIntervalSince1970 * 1000))]
         func service(_ extra: [String: String]) -> SamsungPairingService? {
             SamsungPairingBrowser.service(endpoint: endpoint, record: NWTXTRecord(base.merging(extra) { $1 }))
         }
         XCTAssertTrue(try XCTUnwrap(service(["e2e": "1"])).supportsE2ESMS)
-        XCTAssertFalse(try XCTUnwrap(service([:])).supportsE2ESMS)
-        XCTAssertFalse(try XCTUnwrap(service(["e2e": "0"])).supportsE2ESMS)
-        XCTAssertNil(service(["v": "2", "e2e": "1"]))
+        XCTAssertTrue(try XCTUnwrap(service([:])).supportsE2ESMS)
+        XCTAssertTrue(try XCTUnwrap(service(["e2e": "0"])).supportsE2ESMS)
+        XCTAssertNil(service(["v": "1", "e2e": "1"]))
     }
 
     func testRelayHealthCapabilities() {
@@ -241,8 +222,8 @@ final class E2ESMSAppTests: XCTestCase {
         XCTAssertEqual(pushed.message.deliveryID, E2ESMSFixture.delivery)
         XCTAssertNil(pushed.message.code)
         XCTAssertFalse(pushed.contentTruncated)
-        // The push's 2026-11-03T08:00:00Z (the Relay's arrival rule), not the sealed carrier time.
-        XCTAssertEqual(pushed.message.timestamp, Date(timeIntervalSince1970: 1_793_692_800))
+        // Only the authenticated timestamp determines history order.
+        XCTAssertEqual(pushed.message.timestamp, ISO8601DateFormatter().date(from: E2ESMSFixture.plaintext.timestamp))
     }
 
     func testPlaintextFromKeyedAgentRejected() {
@@ -252,14 +233,9 @@ final class E2ESMSAppTests: XCTestCase {
         }
     }
 
-    func testPlaintextWithoutKeyUnchanged() throws {
-        let pushed = try IncomingRemoteSMS(userInfo: E2ESMSFixture.plaintextPush(agentID: "android-B"),
-                                           keyStore: E2ESMSFixture.store())
-        XCTAssertEqual(pushed.sender, "95588")
-        XCTAssertEqual(pushed.content, "【银行】验证码 123456")
-        XCTAssertEqual(pushed.agentID, "android-B")
-        XCTAssertEqual(pushed.deliveryID, "android-sms-plain")
-        XCTAssertFalse(pushed.contentTruncated)
+    func testPlaintextWithoutKeyRejected() {
+        XCTAssertThrowsError(try IncomingRemoteSMS(userInfo: E2ESMSFixture.plaintextPush(agentID: "android-B"),
+                                                   keyStore: E2ESMSFixture.store()))
     }
 
     func testUndecryptablePushRejected() throws {
@@ -310,10 +286,10 @@ final class E2ESMSAppTests: XCTestCase {
         var unsealed = try E2ESMSFixture.sealedPush(#"{"sender":"95588","content":"正文","timestamp":"2026-11-03T08:00:00Z","truncated":false}"#)
         unsealed["sim_slot"] = "SIM 1"
         XCTAssertNil(try IncomingRemoteSMS(userInfo: unsealed, keyStore: E2ESMSFixture.store()).simSlot)
-        // A plaintext push keeps the Relay's clear field.
+        // Reject plaintext even for an unfamiliar agent.
         var plain = E2ESMSFixture.plaintextPush(agentID: "android-B")
         plain["sim_slot"] = "SIM 1"
-        XCTAssertEqual(try IncomingRemoteSMS(userInfo: plain, keyStore: E2ESMSFixture.store()).simSlot, "SIM 1")
+        XCTAssertThrowsError(try IncomingRemoteSMS(userInfo: plain, keyStore: E2ESMSFixture.store()))
     }
 
     func testRegistrationNeverEncodesE2EKey() throws {

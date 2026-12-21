@@ -97,7 +97,7 @@ public final class VoWLANPairingStore {
 
     public static synchronized List<Record> records(Context context) {
         List<Record> values = read(context);
-        boolean migrated = context.getSharedPreferences(FILE, Context.MODE_PRIVATE)
+        boolean migrated = HostPreferences.open(context, FILE)
                 .getBoolean(LEGACY_MIGRATED, false);
         if (!migrated) {
             byte[] legacy = legacySecret(context);
@@ -111,8 +111,9 @@ public final class VoWLANPairingStore {
             }
             Arrays.fill(legacy, (byte) 0);
             write(context, values);
-            context.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit()
-                    .putBoolean(LEGACY_MIGRATED, true).apply();
+            var migration = HostPreferences.open(context, FILE).edit().putBoolean(LEGACY_MIGRATED, true);
+            if (HostPreferences.PRIVATE) migration.remove(LEGACY_SECRET);
+            migration.apply();
         }
         return values;
     }
@@ -126,7 +127,7 @@ public final class VoWLANPairingStore {
 
     /** Audio frames must never parse JSON, hash secrets or format hex strings. */
     public static boolean isPaired(Context context, String id) {
-        var preferences = context.getSharedPreferences(FILE, Context.MODE_PRIVATE);
+        var preferences = HostPreferences.open(context, FILE);
         if (!preferences.getBoolean(LEGACY_MIGRATED, false)) records(context);
         String revision = preferences.getString(RECORDS, "");
         return authorization.contains(revision, id, () -> {
@@ -155,13 +156,14 @@ public final class VoWLANPairingStore {
         return !records(context).isEmpty();
     }
 
-    public static void clear(Context context) {
-        context.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit()
-                .remove(LEGACY_SECRET).remove(RECORDS).remove(LEGACY_MIGRATED).apply();
+    public static synchronized void clear(Context context) {
+        if (!HostPreferences.open(context, FILE).edit()
+                .remove(LEGACY_SECRET).remove(RECORDS).remove(LEGACY_MIGRATED).commit())
+            throw new IllegalStateException("revocation not persisted");
     }
 
     private static List<Record> read(Context context) {
-        String encoded = context.getSharedPreferences(FILE, Context.MODE_PRIVATE)
+        String encoded = HostPreferences.open(context, FILE)
                 .getString(RECORDS, "");
         return readEncoded(encoded);
     }
@@ -173,19 +175,22 @@ public final class VoWLANPairingStore {
             JSONArray array = new JSONArray(encoded);
             for (int index = 0; index < array.length(); index++) {
                 JSONObject item = array.optJSONObject(index);
+                if (item == null && HostPreferences.PRIVATE) throw new IllegalStateException();
                 if (item == null) continue;
                 byte[] secret;
                 try { secret = decode(item.optString("secret", "")); }
-                catch (IllegalArgumentException error) { continue; }
+                catch (IllegalArgumentException error) { if (HostPreferences.PRIVATE) throw error; continue; }
                 String id = item.optString("id", "");
                 if (id.isEmpty() || !id.equals(fingerprint(secret))) {
                     Arrays.fill(secret, (byte) 0);
+                    if (HostPreferences.PRIVATE) throw new IllegalStateException();
                     continue;
                 }
                 values.add(new Record(id, item.optString("client_hash", ""), secret,
                         item.optLong("created_at", 0), item.optLong("last_seen", 0)));
             }
         } catch (Exception ignored) {
+            if (HostPreferences.PRIVATE) throw new IllegalStateException("Pairing unavailable");
             // A corrupt record must not block the legacy secret migration.
         }
         return values;
@@ -203,19 +208,23 @@ public final class VoWLANPairingStore {
                         .put("created_at", record.createdAtMillis)
                         .put("last_seen", record.lastSeenMillis));
             } catch (Exception ignored) {
+                if (HostPreferences.PRIVATE) throw new IllegalStateException("Pairing unavailable");
                 // Skip an unencodable record rather than losing all pairings.
             }
         }
-        context.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit()
+        HostPreferences.open(context, FILE).edit()
                 .putString(RECORDS, array.toString()).apply();
     }
 
     private static byte[] legacySecret(Context context) {
-        String encoded = context.getSharedPreferences(FILE, Context.MODE_PRIVATE)
+        String encoded = HostPreferences.open(context, FILE)
                 .getString(LEGACY_SECRET, "");
         if (encoded.isEmpty()) return new byte[0];
         try { return decode(encoded); }
-        catch (IllegalArgumentException error) { return new byte[0]; }
+        catch (IllegalArgumentException error) {
+            if (HostPreferences.PRIVATE) throw new IllegalStateException("Pairing unavailable");
+            return new byte[0];
+        }
     }
 
     private static String fingerprint(byte[] secret) {

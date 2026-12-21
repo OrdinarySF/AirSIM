@@ -112,7 +112,7 @@ test("exhausted DO heartbeat returns retryable capacity error, never false succe
 
 class MemoryMediaSocket {
   constructor(role) {
-    this.attachment = { role, owner: false, pendingControl: "" };
+    this.attachment = { role, owner: false, pendingControl: "", waitingForAnswer: true };
     this.sent = [];
     this.closed = false;
   }
@@ -1316,6 +1316,40 @@ test("call websocket authenticates the per-call secret before reaching its durab
   ]);
 });
 
+test("private media checks only a single Bearer before expiry and never forwards credentials", async () => {
+  const env = testEnvironment();
+  env.PRIVATE_ORIGIN = "https://push.airsim.example";
+  const uuid = "d9b59660-05bb-4ea8-9aeb-4505b35c93f9";
+  const secret = "synthetic-call-secret-0123456789";
+  const bearer = "Bearer " + secret;
+  const store = offset => env.DEVICES.put(`call:${uuid}`, JSON.stringify({
+    secret_hash: createHash("sha256").update(secret).digest("hex"),
+    media_expires_at: new Date(Date.now() + offset).toISOString(),
+  }));
+  const forwarded = [];
+  env.MEDIA = { idFromName: name => name, get: () => ({
+    fetch(request) {
+      assert.ok(!request.headers.has("authorization"));
+      forwarded.push(request.headers.get("x-airsim-role"));
+      return new Response();
+    },
+  }) };
+  const connect = (authorization, extra = "") => worker.fetch(new Request(
+    `${env.PRIVATE_ORIGIN}/v1/calls/${uuid}/connect?role=iphone${extra}`,
+    { headers: { upgrade: "websocket", authorization } },
+  ), env);
+  await store(60000);
+  for (const [header, query] of [["", "&token=" + secret], [bearer, "&token=" + secret],
+    [bearer, "&%74oken=other"], [bearer, "&role=agent"], [bearer + ", " + bearer], ["Basic " + secret]]) {
+    assert.equal((await connect(header, query)).status, 401);
+  }
+  assert.equal((await connect(bearer)).status, 200);
+  await store(-10000);
+  assert.equal((await connect(bearer + "x")).status, 401);
+  assert.equal((await connect(bearer)).status, 410);
+  assert.deepEqual(forwarded, ["iphone"]);
+});
+
 test("relay binds the authenticated client role into call control", () => {
   assert.equal(
     bindMediaOwner('{"action":"answer","call_id":"call-9"}', "iphone"),
@@ -1368,6 +1402,91 @@ test("relay queues answer until the Agent media socket connects", () => {
   assert.match(agent.sent[0], /"action":"answer"/);
   assert.equal(iphone.attachment.pendingControl, "");
   assert.ok(iphone.sent.some((message) => message.includes("action_forwarded")));
+});
+
+test("voice hello reserves and queues the iPhone path without submitting answer", () => {
+  const iphone = new MemoryMediaSocket("iphone");
+  const watch = new MemoryMediaSocket("watch");
+  const state = new MemoryMediaState([iphone, watch]);
+  const session = new CallMediaSession(state, {});
+  const hello = { action: "voice_hello", voice_i: "synthetic" };
+  session.webSocketMessage(iphone, JSON.stringify(hello));
+  assert.equal(iphone.attachment.owner, true);
+  const agent = new MemoryMediaSocket("agent");
+  state.sockets.push(agent);
+  session.flushPendingControls(agent);
+  assert.deepEqual(JSON.parse(agent.sent[0]), { ...hello, owner: "iphone" });
+  assert.ok(iphone.sent.every(m => !m.includes("voice_i")));
+  const frame = new Uint8Array(349);
+  session.webSocketMessage(agent, frame);
+  assert.ok(!iphone.sent.includes(frame));
+  session.webSocketMessage(iphone, JSON.stringify({ action: "answer" }));
+  session.webSocketMessage(agent, frame);
+  assert.equal(iphone.sent.at(-1), frame);
+  assert.ok(!watch.sent.includes(frame));
+});
+
+test("replacement retires the old iPhone before any late proof, close or error", async t => {
+  const agent = new MemoryMediaSocket("agent");
+  const old = new MemoryMediaSocket("iphone");
+  old.attachment.connectionID = crypto.randomUUID();
+  const next = new MemoryMediaSocket("iphone");
+  // Retain old in the runtime enumeration until its eventual close callback.
+  old.close = () => {};
+  const state = new MemoryMediaState([agent, old]);
+  state.acceptWebSocket = socket => state.sockets.push(socket);
+  const session = new CallMediaSession(state, {});
+  const previous = globalThis.WebSocketPair;
+  globalThis.WebSocketPair = class { constructor() { return [{}, next]; } };
+  t.after(() => {
+    if (previous === undefined) delete globalThis.WebSocketPair;
+    else globalThis.WebSocketPair = previous;
+  });
+  // Node's built-in Response cannot represent a 101. Capture only the upgrade.
+  t.mock.method(globalThis, "Response", class { constructor(_, init) { return init; } });
+  await session.fetch({ headers: new Headers({ upgrade: "websocket", "x-airsim-role": "iphone" }) });
+  const connected = JSON.parse(agent.sent[0]);
+  assert.equal(connected.event, "peer_connected");
+  assert.deepEqual(session.mediaPeers("agent"), [next]);
+  session.webSocketMessage(old, JSON.stringify({ action: "answer", voice_mac: "late" }));
+  session.webSocketClose(old, 1000, "");
+  session.webSocketError(old);
+  assert.equal(agent.sent.length, 1, "no late proof or disconnect from a retired socket");
+  assert.match(connected.connection_id, /^[a-f0-9-]{36}$/);
+  assert.notEqual(connected.connection_id, old.attachment.connectionID);
+  for (const action of ["voice_hello", "answer", "end", "reject"]) {
+    session.webSocketMessage(next, JSON.stringify({ action, connection_id: "forged" }));
+    assert.equal(JSON.parse(agent.sent.at(-1)).connection_id, connected.connection_id);
+  }
+  session.webSocketError(next);
+  session.webSocketClose(next, 1000, "");
+  const ends = agent.sent.map(JSON.parse).filter(m => m.event === "peer_disconnected");
+  assert.deepEqual(ends, [{ event: "peer_disconnected", role: "iphone", connection_id: connected.connection_id }]);
+});
+
+test("a replacement socket never inherits encrypted traffic before its own answer", () => {
+  const agent = new MemoryMediaSocket("agent");
+  const iphone = new MemoryMediaSocket("iphone");
+  const state = new MemoryMediaState([agent, iphone]);
+  const session = new CallMediaSession(state, {});
+  session.webSocketMessage(iphone, JSON.stringify({ action: "answer" }));
+  const old = new Uint8Array(349);
+  const replacement = new MemoryMediaSocket("iphone");
+  replacement.attachment.owner = true;
+  state.sockets = [agent, replacement];
+  session.webSocketMessage(agent, old);
+  assert.ok(!replacement.sent.includes(old));
+  session.webSocketMessage(replacement, JSON.stringify({ action: "answer" }));
+  state.sockets = [replacement];
+  session.webSocketMessage(replacement, JSON.stringify({ action: "answer", voice_mac: "old proof" }));
+  assert.equal(replacement.attachment.pendingControl, "");
+  const newAgent = new MemoryMediaSocket("agent");
+  state.sockets = [newAgent, replacement];
+  session.webSocketMessage(replacement, old);
+  assert.ok(!newAgent.sent.includes(old));
+  session.webSocketMessage(replacement, JSON.stringify({ action: "answer" }));
+  session.webSocketMessage(replacement, old);
+  assert.ok(newAgent.sent.includes(old));
 });
 
 test("relay forwards binary PCM in both directions only to the claimed iPhone", () => {

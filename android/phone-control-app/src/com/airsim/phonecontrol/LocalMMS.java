@@ -99,7 +99,7 @@ final class LocalMMS {
     if (sub < 0) sub = SubscriptionManager.getDefaultSmsSubscriptionId();
     if (sub < 0) throw new IllegalStateException("请先选择默认短信 SIM");
     String file = UUID.randomUUID() + ".pdu";
-    Files.write(MMSFileProvider.file(c, file).toPath(), new byte[0]);
+    HostMMS.write(MMSFileProvider.file(c, file), new byte[0]);
     j.put("sub", sub)
         .put("file", file)
         .put("state", "downloading")
@@ -149,7 +149,7 @@ final class LocalMMS {
     byte[] encoded = new PduComposer(c, request).make();
     if (encoded == null || encoded.length > LIMIT) throw new IOException("彩信过大，请选择较小的附件");
     String file = UUID.randomUUID() + ".pdu";
-    Files.write(MMSFileProvider.file(c, file).toPath(), encoded);
+    HostMMS.write(MMSFileProvider.file(c, file), encoded);
     JSONObject j =
         new JSONObject()
             .put("file", file)
@@ -198,7 +198,7 @@ final class LocalMMS {
       LocalSMSNotifications.show(c, j.optString("peer"), "彩信操作失败，请检查移动数据、彩信 APN 和 SIM 后重试");
       return;
     }
-    byte[] raw = bytes(new FileInputStream(MMSFileProvider.file(c, j.getString("file"))));
+    byte[] raw = HostMMS.read(MMSFileProvider.file(c, j.getString("file")));
     GenericPdu parsed = new PduParser(raw).parse();
     if ("download".equals(uri.getAuthority())) {
       if (!(parsed instanceof RetrieveConf m)) throw new IOException("彩信下载结果无法解析");
@@ -389,7 +389,7 @@ final class LocalMMS {
       byte[] raw = new PduComposer(c, pdu).make();
       if (raw == null) return;
       String id = "mms-ack-" + UUID.randomUUID(), file = UUID.randomUUID() + ".pdu";
-      Files.write(MMSFileProvider.file(c, file).toPath(), raw);
+      HostMMS.write(MMSFileProvider.file(c, file), raw);
       JSONObject j = new JSONObject().put("file", file).put("state", "ack");
       if (!prefs(c).edit().putString(id, j.toString()).commit()) return;
       SmsManager manager = SmsManager.getSmsManagerForSubscriptionId(sub);
@@ -423,6 +423,6 @@ final class LocalMMS {
   }
 
   static SharedPreferences prefs(Context c) {
-    return c.getSharedPreferences("local_mms", Context.MODE_PRIVATE);
+    return HostPreferences.open(c, "local_mms");
   }
 }

@@ -142,9 +142,10 @@ final class WiredHTTPTransport: @unchecked Sendable {
         systemRouting ? nil : min(1.5, max(1, requestTimeout))
     }
 
-    func send(_ request: URLRequest, uploadFileURL: URL? = nil) async throws -> WiredHTTPResponse {
+    func send(_ request: URLRequest, uploadFileURL: URL? = nil, readOnlyEnvelope: Bool = false) async throws -> WiredHTTPResponse {
         try Task.checkCancellation()
-        guard let url = request.url,
+        guard request.value(forHTTPHeaderField: "X-AirSIM-VoWLAN-Version") == nil,
+              let url = request.url,
               let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
               let host = url.host,
               let rawPort = UInt16(exactly: url.port ?? (scheme == "https" ? 443 : 80)),
@@ -179,7 +180,7 @@ final class WiredHTTPTransport: @unchecked Sendable {
                 request, host: NWEndpoint.Host(host), port: port, body: body, route: .type(.wifi))
         } catch {
             try Task.checkCancellation()
-            guard Self.allowsInterfaceFallback(httpMethod: request.httpMethod),
+            guard readOnlyEnvelope || Self.allowsInterfaceFallback(httpMethod: request.httpMethod),
                   (error as? WiredHTTPError)?.isInterfaceFailure == true else { throw error }
             // A local address can also be reached through a VPN when the phone is not on
             // the Wi-Fi subnet; allow the system route as a read-only fallback.
@@ -336,13 +337,6 @@ private final class WiredHTTPRequestOperation: @unchecked Sendable {
         guard !finished else { return }
         // NWConnection 的回调使用弱引用；请求结束前由操作自持有，避免局部变量离开作用域后提前释放。
         keepAlive = self
-#if DEBUG
-        connection.pathUpdateHandler = { [weak self] path in
-            guard let self else { return }
-            let interfaces = path.availableInterfaces.map { "\($0.name):\($0.type)" }.joined(separator: ",")
-            print("[AirSIM Network] route=\(self.route.description) status=\(path.status) reason=\(path.unsatisfiedReason) available=\(interfaces)")
-        }
-#endif
         connection.stateUpdateHandler = { [weak self] state in
             guard let self else { return }
             switch state {
@@ -357,10 +351,6 @@ private final class WiredHTTPRequestOperation: @unchecked Sendable {
                 self.sendRequest()
             case let .failed(error):
                 self.finish(.failure(WiredHTTPError.connectionFailed(error.localizedDescription)))
-#if DEBUG
-            case let .waiting(error):
-                print("[AirSIM Network] route=\(self.route.description) waiting=\(error.localizedDescription)")
-#endif
             case .cancelled:
                 if !self.finished { self.finish(.failure(WiredHTTPError.connectionClosed)) }
             default:

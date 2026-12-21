@@ -580,31 +580,6 @@ struct CloudPCMControlMessage: Equatable, Sendable {
     }
 }
 
-struct CloudCallControlEnvelope: Codable, Equatable, Sendable {
-    let action: String
-    let callID: String
-    let callUUID: String
-    let generation: UInt64
-    let commandID: String
-    let traceID: String
-    var earlyMediaVersion: Int? = 1
-    var audioBufferVersion: Int? = nil
-    var audioBufferMode: String? = nil
-    var audioBufferMilliseconds: Int? = nil
-
-    enum CodingKeys: String, CodingKey {
-        case earlyMediaVersion = "early_media_version"
-        case audioBufferVersion = "audio_buffer_version"
-        case audioBufferMode = "audio_buffer_mode"
-        case audioBufferMilliseconds = "audio_buffer_ms"
-        case action, generation
-        case callID = "call_id"
-        case callUUID = "call_uuid"
-        case commandID = "command_id"
-        case traceID = "trace_id"
-    }
-}
-
 struct CloudCallControlCredentials: Equatable, Sendable {
     let relayURL: String
     let deviceID: String
@@ -686,121 +661,23 @@ enum CloudCallControlClientError: LocalizedError {
     }
 }
 
+@MainActor
 enum CloudCallControlClient {
-    private struct Submission: Encodable {
-        let action: String
-        let callID: String
-        let callUUID: String
-        let generation: UInt64
-        let commandID: String
-        let traceID: String
-        let owner = "iphone"
-        let deviceID: String
-        let deviceSecret: String
-
-        enum CodingKeys: String, CodingKey {
-            case action, generation, owner
-            case callID = "call_id"
-            case callUUID = "call_uuid"
-            case commandID = "command_id"
-            case traceID = "trace_id"
-            case deviceID = "device_id"
-            case deviceSecret = "device_secret"
+    static func end(_ envelope: CloudCallControlEnvelope,
+                    credentials: CloudCallControlCredentials) async throws -> CloudCallControlReceipt {
+        guard let agent = envelope.agentID, ["end","reject"].contains(envelope.action) else { throw VoiceError.invalid }
+        func current() throws -> VoiceBinding {
+            let key = try VoiceKeyStore.current(agent)
+            guard key.deviceID == credentials.deviceID, key.relay == credentials.relayURL else { throw VoiceError.pairing }
+            return key
         }
-    }
-
-    static func submissionRequest(
-        envelope: CloudCallControlEnvelope,
-        credentials: CloudCallControlCredentials
-    ) throws -> URLRequest {
-        guard let url = RelayEndpoint.url(
-            base: credentials.relayURL,
-            path: "/v2/calls/\(envelope.callUUID)/actions"
-        ) else { throw CloudCallControlClientError.invalidRelayURL }
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.timeoutInterval = 8
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONEncoder().encode(Submission(
-            action: envelope.action,
-            callID: envelope.callID,
-            callUUID: envelope.callUUID,
-            generation: envelope.generation,
-            commandID: envelope.commandID,
-            traceID: envelope.traceID,
-            deviceID: credentials.deviceID,
-            deviceSecret: credentials.deviceSecret
-        ))
-        return request
-    }
-
-    static func resultRequest(
-        envelope: CloudCallControlEnvelope,
-        credentials: CloudCallControlCredentials
-    ) throws -> URLRequest {
-        guard let url = RelayEndpoint.url(
-            base: credentials.relayURL,
-            path: "/v2/calls/\(envelope.callUUID)/actions/\(envelope.commandID)"
-        ) else { throw CloudCallControlClientError.invalidRelayURL }
-        var request = URLRequest(url: url)
-        request.httpMethod = "GET"
-        request.timeoutInterval = 8
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-        request.setValue("Bearer \(credentials.deviceSecret)", forHTTPHeaderField: "Authorization")
-        request.setValue(credentials.deviceID, forHTTPHeaderField: "X-AirSIM-Device-ID")
-        return request
-    }
-
-    static func submit(
-        envelope: CloudCallControlEnvelope,
-        credentials: CloudCallControlCredentials,
-        session: URLSession = URLSession(configuration: .ephemeral)
-    ) async throws -> CloudCallControlReceipt {
-        try await execute(
-            submissionRequest(envelope: envelope, credentials: credentials),
-            session: session,
-            acceptedStatusCodes: 200...202
-        )
-    }
-
-    static func awaitFinalReceipt(
-        envelope: CloudCallControlEnvelope,
-        credentials: CloudCallControlCredentials,
-        session: URLSession = URLSession(configuration: .ephemeral),
-        timeout: TimeInterval = 30
-    ) async throws -> CloudCallControlReceipt {
-        let deadline = Date().addingTimeInterval(timeout)
-        while Date() < deadline {
-            let receipt: CloudCallControlReceipt = try await execute(
-                resultRequest(envelope: envelope, credentials: credentials),
-                session: session,
-                acceptedStatusCodes: 200...200
-            )
-            if receipt.isFinal { return receipt }
-            try await Task.sleep(for: .milliseconds(250))
-        }
-        throw CloudCallControlClientError.timeout
-    }
-
-    private static func execute<T: Decodable>(
-        _ request: URLRequest,
-        session: URLSession,
-        acceptedStatusCodes: ClosedRange<Int>
-    ) async throws -> T {
-        let (data, response) = try await RelayEgressGate.shared.send(request, using: session)
-        guard let http = response as? HTTPURLResponse else {
-            throw CloudCallControlClientError.invalidResponse
-        }
-        guard acceptedStatusCodes.contains(http.statusCode) else {
-            let detail = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String
-            throw CloudCallControlClientError.from(statusCode: http.statusCode, detail: detail)
-        }
-        do {
-            return try JSONDecoder().decode(T.self, from: data)
-        } catch {
-            throw CloudCallControlClientError.invalidResponse
-        }
+        let endpoint = PrivateCloud(credentials)
+        let command = try PrivateCloud.Command(current(), id: envelope.commandID, value: [
+            "type":"call_control", "command_id":envelope.commandID, "target_agent_id":agent, "action":envelope.action,
+            "call":["call_id":envelope.callID,"call_uuid":envelope.callUUID,"generation":envelope.generation] as [String:Any]
+        ])
+        try await endpoint.enqueue(command)
+        return try await endpoint.result(command, timeout: 8, key: current, as: CloudCallControlReceipt.self)
     }
 }
 
@@ -939,7 +816,7 @@ enum CloudAnswerFailureNotifier {
 final class IPhoneCloudCallSession {
     static let shared = IPhoneCloudCallSession()
 
-    private let media = IPhoneCloudCallMediaBridge()
+    private let media: IPhoneCloudCallMediaBridge
     private(set) var call: IncomingVoIPCall?
     private(set) var answered = false
     private(set) var lifecycleState: CallLifecycleState = .idle
@@ -967,7 +844,8 @@ final class IPhoneCloudCallSession {
     private var answerAcknowledged = false
     /// Set once the answer's failure is decided; no retry or replay may follow.
     private var answerAbandoned = false
-    private var earlyAnswerEnvelope: CloudCallControlEnvelope?
+    private var attemptID = UUID()
+    private var systemCallID: UUID?
     private var carrierEarlyMediaEnabled = true
     private var earlyMediaReady = false
     private var earlyPlaybackNotified = false
@@ -992,7 +870,15 @@ final class IPhoneCloudCallSession {
     var isRecovering: Bool { reconnectTask != nil }
     var isAudioRunning: Bool { media.isAudioRunning }
 
-    private init() {
+    init(binding: @escaping @MainActor (String?) throws -> VoiceBinding = { try VoiceKeyStore.current($0) },
+         credential: @escaping @MainActor () -> CloudCallControlCredentials? = {
+             VoIPPushController.shared.cloudCallControlCredentials()
+         },
+         socket: @escaping @Sendable (URLRequest) -> any CloudMediaSocket = {
+             URLSession(configuration: .ephemeral, delegate: NoRedirectDelegate.shared, delegateQueue: nil)
+                 .webSocketTask(with: $0)
+         }) {
+        media = IPhoneCloudCallMediaBridge(binding: binding, credential: credential, socket: socket)
         answerProgress = CloudAnswerProgressCoordinator()
         answerProgress.isCurrent = { [weak self] incoming in
             guard let self, let call = self.call, self.answered else { return false }
@@ -1002,37 +888,44 @@ final class IPhoneCloudCallSession {
             self?.finishFailedAnswer(failure, for: incoming)
         }
         answerProgress.onFailureDecided = { [weak self] _, incoming in
-            self?.abandonAnswer(for: incoming.uuid)
+            self?.abandonAnswer(for: incoming)
         }
-        media.onConnectionLost = { connection in
+        media.onVoiceFailure = { [weak self] connection in
             Task { @MainActor in
-                let session = IPhoneCloudCallSession.shared
+                guard let session = self, !session.answerAbandoned else { return }
+                guard session.call != nil, session.media.isCurrentConnection(connection) else { return }
+                let kit = CallKitController.shared
+                let systemID = session.systemCallID
+                session.emitLifecycle(.failed, source: .agent, failure: VoiceError.invalid.localizedDescription)
+                await session.end()
+                if let systemID, kit.currentSystemCallUUID == systemID { kit.reportCurrentCallEnded(reason: .failed) }
+                CloudAnswerFailureNotifier.post(.voiceAuthentication)
+            }
+        }
+        media.onConnectionLost = { [weak self] connection in
+            Task { @MainActor in
+                guard let session = self, !session.answerAbandoned else { return }
                 guard session.call != nil, session.media.isCurrentConnection(connection) else { return }
                 session.answerAcknowledged = false
                 session.requestMediaRebuild(.connectionLost)
             }
         }
-        media.onControl = { control, connection in
+        media.onControl = { [weak self] control, connection in
             Task { @MainActor in
-                let session = IPhoneCloudCallSession.shared
+                guard let session = self, !session.answerAbandoned else { return }
                 let status = control.status
-                let relayStatuses = ["action_queued", "action_forwarded", "peer_connected", "owner_claimed"]
-                await AgentVerboseTraceRecorder.shared.recordEvent(
-                    source: relayStatuses.contains(status) ? "RELAY" : "AGENT",
-                    category: relayStatuses.contains(status) ? "relay" : "cloud-call-control",
-                    phase: status,
-                    title: control.action.map { "通话控制 · \($0)" } ?? "云端通话状态",
-                    detail: control.message ?? "",
-                    fields: control.traceFields,
-                    isFailure: status == "action_error"
-                )
-                // The trace await can outlive hangup or even the next call.
                 guard let call = session.call, session.media.isCurrentConnection(connection),
                       control.matches(callID: call.callID, uuid: call.uuid, generation: call.generation) else { return }
+                // A refusal must revoke the attempt before an asynchronous diagnostic write.
                 session.answerProgress.apply(.control(
                     status: status, role: control.role,
                     identified: control.identifiesAnswer(callID: call.callID, uuid: call.uuid, generation: call.generation)
                 ), for: call)
+                await AgentVerboseTraceRecorder.shared.recordEvent(
+                    source: "AGENT", category: "cloud-call-control", phase: "received",
+                    title: "收到已认证的云端信令", isFailure: status == "action_error"
+                )
+                guard !session.answerAbandoned, session.media.isCurrentConnection(connection) else { return }
                 switch status {
                 case "early_media", "early_media_ready_v1":
                     // New capability requires all identity fields (legacy controls
@@ -1050,7 +943,11 @@ final class IPhoneCloudCallSession {
                     session.earlyMediaUnavailable = true
                     session.media.stopAudio()
                 case _ where CloudCallAnswerPolicy.isAcknowledged(status: status):
+                    guard session.media.isAuthenticated else { return }
                     session.confirmAnswer()
+                    if status == "answer_ok", CallKitController.shared.audioSessionIsActive {
+                        session.startAudioWithRetry()
+                    }
                     if status == "active" {
                         session.earlyMediaReady = false
                         if session.lifecycleState != .active { session.media.stopAudio() } // fence receive-only generation
@@ -1076,18 +973,14 @@ final class IPhoneCloudCallSession {
                         attempt: 1,
                         maximumAttempts: CloudCallRetryPolicy.reconnectDelays.count
                     )
-                case "pcm_stats":
-                    if (control.downlinkBytes ?? 0) > 0, session.media.isAudioRunning {
-                        session.audioState = .connected
-                    }
                 default:
                     break
                 }
             }
         }
-        media.onDownlinkPlayback = { connection in
+        media.onDownlinkPlayback = { [weak self] connection in
             Task { @MainActor in
-                let session = IPhoneCloudCallSession.shared
+                guard let session = self, !session.answerAbandoned else { return }
                 if session.media.isCurrentConnection(connection), session.earlyMediaAudible, !session.earlyPlaybackNotified {
                     session.earlyPlaybackNotified = true
                     session.onEarlyPlayback?()
@@ -1101,9 +994,9 @@ final class IPhoneCloudCallSession {
                 }
             }
         }
-        media.onDownlinkFrame = { bytes, peak, jitterBufferFrames, droppedFrames, connection in
+        media.onDownlinkFrame = { [weak self] bytes, peak, jitterBufferFrames, droppedFrames, connection in
             Task { @MainActor in
-                let session = IPhoneCloudCallSession.shared
+                guard let session = self, !session.answerAbandoned else { return }
                 guard session.call != nil, session.media.isCurrentConnection(connection) else { return }
                 session.mediaHealthTracker?.recordDownlink(
                     bytes: bytes,
@@ -1115,9 +1008,9 @@ final class IPhoneCloudCallSession {
                 session.publishMediaHealth()
             }
         }
-        media.onUplinkFrame = { bytes, peak, connection in
+        media.onUplinkFrame = { [weak self] bytes, peak, connection in
             Task { @MainActor in
-                let session = IPhoneCloudCallSession.shared
+                guard let session = self, !session.answerAbandoned else { return }
                 guard session.call != nil, session.media.isCurrentConnection(connection) else { return }
                 session.mediaHealthTracker?.recordUplink(bytes: bytes, peak: peak, at: Date())
                 session.publishMediaHealth()
@@ -1126,8 +1019,17 @@ final class IPhoneCloudCallSession {
     }
 
     func answer(_ incoming: IncomingVoIPCall) async throws {
-        guard let url = incoming.authenticatedMediaURL else {
+        let callChanged = call.map { !CloudAnswerProgressCoordinator.sameAttempt($0, incoming) } ?? true
+        if !callChanged, answerAbandoned { return }
+        guard incoming.authenticatedMediaURL != nil else {
             throw IPhoneCloudCallError.mediaUnavailable
+        }
+        do {
+            let binding = try media.binding(incoming.agentID)
+            guard binding.verified else { throw VoiceError.pairing }
+        } catch {
+            CloudAnswerFailureNotifier.post(.voiceAuthentication)
+            throw error
         }
         // CallKit owns the shared AVAudioSession after didActivate. Re-setting its
         // category from the cloud answer backend makes iOS deactivate the system
@@ -1135,8 +1037,12 @@ final class IPhoneCloudCallSession {
         if !CallKitController.shared.audioSessionIsActive {
             try media.prepareForCallKit()
         }
-        let callChanged = call?.uuid != incoming.uuid
-        if callChanged { media.configureAudioBuffer(CloudAudioBufferPolicy.current()) }
+        if callChanged {
+            if call != nil { stop() }
+            media.configureAudioBuffer(CloudAudioBufferPolicy.current())
+        }
+        let attempt = attemptID
+        systemCallID = CallKitController.shared.currentSystemCallUUID
         call = incoming
         answered = true
         emitLifecycle(.connecting, source: .callKit)
@@ -1150,25 +1056,22 @@ final class IPhoneCloudCallSession {
         }
         // The cloud's time limit starts here, not while a local route was tried first.
         answerProgress.begin(for: incoming)
-        // Submitting answer must not wait for the media WebSocket. Relay can
-        // forward the answer while the PCM socket is still connecting; otherwise
-        // CallKit sits with an active audio session for tens of seconds and iOS
-        // eventually deactivates it.
-        submitEarlyAnswer(incoming)
+        // HTTP answer has no authenticated peer challenge. Only the WSS proof can answer.
+        guard attemptID == attempt, !answerAbandoned else { return }
         if callChanged || !media.isConnected {
             media.stop()
             do {
-                try await media.connect(to: url)
+                try await media.connect(call: incoming)
             } catch {
                 // 系统接听动作不能因为第一次 WebSocket 建连抖动而直接失败。
                 // 保留同一通话并在后台有界重连，成功后再补发 answer 控制帧。
-                guard call?.uuid == incoming.uuid, answered else { return }
+                guard attemptID == attempt, answered, !answerAbandoned else { return }
                 requestMediaRebuild(.connectionLost)
                 scheduleAnswerConfirmation(for: incoming)
                 return
             }
         }
-        guard call?.uuid == incoming.uuid, answered else { return }
+        guard attemptID == attempt, answered, !answerAbandoned else { return }
         scheduleAnswerConfirmation(for: incoming)
     }
 
@@ -1246,20 +1149,7 @@ final class IPhoneCloudCallSession {
             }
             do {
                 await tracePersistentControl(envelope, phase: "submitting")
-                let receipt = try await CloudCallControlClient.submit(
-                    envelope: envelope,
-                    credentials: credentials
-                )
-                await tracePersistentControl(
-                    envelope,
-                    phase: receipt.agentConnected == true ? "forwarded" : "persisted",
-                    detail: receipt.status
-                )
-                let final = receipt.isFinal ? receipt : try await CloudCallControlClient.awaitFinalReceipt(
-                    envelope: envelope,
-                    credentials: credentials,
-                    timeout: envelope.action == "answer" ? 30 : 8
-                )
+                let final = try await CloudCallControlClient.end(envelope, credentials: credentials)
                 guard final.terminationConfirmed else {
                     throw CloudCallControlClientError.rejected(
                         final.error ?? "Agent 未确认蜂窝通话已经结束"
@@ -1348,14 +1238,8 @@ final class IPhoneCloudCallSession {
             source: "APP",
             category: "cloud-call-control",
             phase: "credentials_unavailable",
-            title: "通话控制 · \(action)",
+            title: "云端信令不可用",
             detail: "缺少 Relay 设备凭证",
-            fields: [
-                "action": action,
-                "call_id": call.callID,
-                "call_uuid": call.uuid.uuidString.lowercased(),
-                "generation": String(call.generation),
-            ],
             isFailure: true
         )
     }
@@ -1370,16 +1254,7 @@ final class IPhoneCloudCallSession {
             source: "APP",
             category: "cloud-call-control",
             phase: phase,
-            title: "通话控制 · \(envelope.action)",
-            detail: detail,
-            fields: [
-                "action": envelope.action,
-                "call_id": envelope.callID,
-                "call_uuid": envelope.callUUID,
-                "generation": String(envelope.generation),
-                "command_id": envelope.commandID,
-                "trace_id": envelope.traceID,
-            ],
+            title: "云端信令",
             isFailure: isFailure
         )
     }
@@ -1402,7 +1277,7 @@ final class IPhoneCloudCallSession {
     }
 
     func startAudioWithRetry() {
-        guard canAttemptAudio else { return }
+        guard canAttemptAudio, media.isAuthenticated else { return }
         if call?.isOutgoing == true && lifecycleState == .connecting && (!carrierEarlyMediaEnabled || !earlyMediaReady) { return }
         if media.isAudioRunning {
             // An engine can run with zero received PCM. Do not erase a pending
@@ -1508,8 +1383,10 @@ final class IPhoneCloudCallSession {
         publishMediaHealth()
     }
 
-    func stop() {
-        answerProgress.cancel()
+    // The presentation may remain for two seconds. The right to answer ends now.
+    private func revokeMedia() {
+        attemptID = UUID()
+        media.stop()
         answerRetryGeneration &+= 1
         answerRetryTask?.cancel()
         answerRetryTask = nil
@@ -1519,7 +1396,11 @@ final class IPhoneCloudCallSession {
         reconnectTask = nil
         mediaHealthTask?.cancel()
         mediaHealthTask = nil
-        media.stop()
+    }
+
+    func stop() {
+        revokeMedia()
+        answerProgress.cancel()
         call = nil
         answered = false
         lifecycleState = .idle
@@ -1527,44 +1408,10 @@ final class IPhoneCloudCallSession {
         earlyPlaybackNotified = false; earlyMediaUnavailable = false
         answerAcknowledged = false
         answerAbandoned = false
-        earlyAnswerEnvelope = nil
+        systemCallID = nil
         audioState = .idle
         mediaHealthTracker = nil
         mediaHealthSnapshot = CloudMediaHealthSnapshot()
-    }
-
-    /// Best-effort HTTP answer before the media socket is ready. The in-band
-    /// confirmation loop remains authoritative and retries if this request races.
-    private func submitEarlyAnswer(_ incoming: IncomingVoIPCall) {
-        guard let envelope = media.controlEnvelope(action: "answer", call: incoming),
-              let credentials = VoIPPushController.shared.cloudCallControlCredentials() else { return }
-        earlyAnswerEnvelope = envelope
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            await self.tracePersistentControl(envelope, phase: "early_submitting")
-            do {
-                let receipt = try await CloudCallControlClient.submit(
-                    envelope: envelope, credentials: credentials
-                )
-                guard self.call?.uuid == incoming.uuid, self.answered else { return }
-                self.answerProgress.apply(.earlyReceipt(agentConnected: receipt.agentConnected == true),
-                                          for: incoming)
-                await self.tracePersistentControl(
-                    envelope,
-                    phase: receipt.agentConnected == true ? "early_forwarded" : "early_persisted",
-                    detail: receipt.status
-                )
-            } catch {
-                guard self.call?.uuid == incoming.uuid, self.answered else { return }
-                if case .relayUnavailable = error as? CloudCallControlClientError {
-                    self.answerProgress.apply(.relayUnavailable, for: incoming)
-                }
-                await self.tracePersistentControl(
-                    envelope, phase: "early_failed",
-                    detail: error.localizedDescription, isFailure: true
-                )
-            }
-        }
     }
 
     private func scheduleAnswerConfirmation(for incoming: IncomingVoIPCall) {
@@ -1588,11 +1435,7 @@ final class IPhoneCloudCallSession {
                       answered,
                       !answerAcknowledged,
                       call?.uuid == incoming.uuid else { return }
-                if let earlyAnswerEnvelope {
-                    media.sendControl(earlyAnswerEnvelope)
-                } else {
-                    media.sendControl("answer", call: incoming)
-                }
+                media.sendHello(call: incoming)
             }
             guard answered, !answerAcknowledged, call?.uuid == incoming.uuid else { return }
             audioState = .failed("模块未确认接听，正在等待 Agent 控制通道恢复")
@@ -1601,18 +1444,16 @@ final class IPhoneCloudCallSession {
 
     private func replayAnswerIfNeeded() {
         guard answered, !answerAcknowledged, !answerAbandoned, let call else { return }
-        media.sendControl("answer", call: call)
+        media.sendHello(call: call)
     }
 
     /// The answer failed and the failure is on screen: stop asking Android to pick up.
     /// A retry that succeeded now (for example once Shizuku is back) would connect the
     /// caller to nobody.
-    private func abandonAnswer(for uuid: UUID) {
-        guard call?.uuid == uuid else { return }
+    private func abandonAnswer(for incoming: IncomingVoIPCall) {
+        guard let call, CloudAnswerProgressCoordinator.sameAttempt(call, incoming) else { return }
         answerAbandoned = true
-        answerRetryGeneration &+= 1
-        answerRetryTask?.cancel()
-        answerRetryTask = nil
+        revokeMedia()
     }
 
     private func confirmAnswer() {
@@ -1623,11 +1464,12 @@ final class IPhoneCloudCallSession {
     }
 
     private func requestMediaRebuild(_ issue: CloudMediaHealthIssue) {
-        guard reconnectTask == nil, let call, answered else { return }
+        guard !answerAbandoned, reconnectTask == nil, let call, answered else { return }
         if mediaHealthTracker == nil {
             mediaHealthTracker = CloudMediaHealthTracker(startedAt: Date(), maximumRebuilds: 3)
         }
         guard mediaHealthTracker?.beginRebuild(for: issue, at: Date()) == true else {
+            media.stop()
             audioState = .failed("云端媒体已完成 3 次重建，停止自动重试")
             publishMediaHealth()
             traceMediaHealth(issue: issue, phase: "rebuild_exhausted", call: call, isFailure: true)
@@ -1704,8 +1546,8 @@ final class IPhoneCloudCallSession {
     }
 
     private func recoverConnectionIfNeeded() {
-        guard reconnectTask == nil, let call, answered,
-              let url = call.authenticatedMediaURL else { return }
+        guard !answerAbandoned, reconnectTask == nil, let call, answered,
+              call.authenticatedMediaURL != nil else { return }
         media.stopAudio()
         audioState = .connecting(attempt: 1, maximumAttempts: CloudCallRetryPolicy.reconnectDelays.count)
         let id = UUID()
@@ -1716,11 +1558,12 @@ final class IPhoneCloudCallSession {
             let delays = CloudCallRetryPolicy.reconnectDelays
             await CloudCallRecoveryCoordinator.run(
                 delays: delays,
-                isCurrent: { self.call?.uuid == call.uuid && self.answered && self.reconnectID == id },
+                isCurrent: { !self.answerAbandoned && self.answered && self.reconnectID == id &&
+                    self.call.map { CloudAnswerProgressCoordinator.sameAttempt($0, call) } == true },
                 connect: { index in
                     self.audioState = .connecting(attempt: index + 1, maximumAttempts: delays.count)
                     self.media.stop()
-                    try await self.media.connect(to: url)
+                    try await self.media.connect(call: call)
                 }, connected: {
                     self.answerAcknowledged = false
                     self.replayAnswerIfNeeded()
@@ -1744,7 +1587,7 @@ private struct CloudCallControlOperationIdentity {
 
 /// URLSession ping cancellation can race the explicit stopped/identity check.
 /// A CheckedContinuation must be resumed exactly once, otherwise Swift traps.
-private final class OneShotThrowingContinuation {
+private final class OneShotThrowingContinuation: @unchecked Sendable {
     private let lock = NSLock()
     private var finished = false
     private let continuation: CheckedContinuation<Void, Error>
@@ -1804,18 +1647,48 @@ final class CloudAudioRouteRecovery {
     }
 }
 
+protocol CloudMediaSocket: AnyObject, Sendable {
+    func resume()
+    func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?)
+    func sendPing(pongReceiveHandler: @escaping @Sendable (Error?) -> Void)
+    func receive(completionHandler: @escaping @Sendable (Result<URLSessionWebSocketTask.Message, Error>) -> Void)
+    func send(_ message: URLSessionWebSocketTask.Message, completionHandler: @escaping @Sendable (Error?) -> Void)
+}
+
+extension URLSessionWebSocketTask: CloudMediaSocket {}
+
 private final class IPhoneCloudCallMediaBridge: @unchecked Sendable {
+    let binding: @MainActor (String?) throws -> VoiceBinding
+    private let credential: @MainActor () -> CloudCallControlCredentials?
+    private let makeSocket: @Sendable (URLRequest) -> any CloudMediaSocket
     var onConnectionLost: ((UUID) -> Void)?
+    var onVoiceFailure: ((UUID) -> Void)?
+    private var voice: VoiceSession?
+    private var voiceAnswer: CloudCallControlEnvelope?
+    var isAuthenticated: Bool { queue.sync { !stopped && voice?.authenticated == true } }
     var onControl: ((CloudPCMControlMessage, UUID) -> Void)?
     var onDownlinkPlayback: ((UUID) -> Void)?
     var onDownlinkFrame: ((_ bytes: Int, _ peak: Int, _ jitterBufferFrames: Int, _ droppedFrames: Int, _ connection: UUID) -> Void)?
     var onUplinkFrame: ((_ bytes: Int, _ peak: Int, _ connection: UUID) -> Void)?
 
     private let queue = DispatchQueue(label: "com.example.airsim.iphone-cloud-media", qos: .userInteractive)
-    private var webSocket: URLSessionWebSocketTask?
+    private var webSocket: (any CloudMediaSocket)?
     private var relayLease: RelayEgressGate.Lease?
     private var connectionID = UUID()
-    func isCurrentConnection(_ id: UUID) -> Bool { queue.sync { connectionID == id } }
+    private var pendingPing: OneShotThrowingContinuation?
+    // Revocation cannot sit behind a queued challenge. Serialize it with the final
+    // socket submission, leaving crypto, audio work and asynchronous completion outside.
+    private let permissionLock = NSLock()
+    private var permittedID: UUID?
+    func isCurrentConnection(_ id: UUID) -> Bool { permissionLock.withLock { permittedID == id } }
+
+    private func submit(_ message: URLSessionWebSocketTask.Message, to socket: any CloudMediaSocket,
+                        completion: @escaping @Sendable (Error?) -> Void) {
+        permissionLock.withLock {
+            guard permittedID == connectionID, !stopped, webSocket === socket else { return }
+            socket.send(message, completionHandler: completion)
+        }
+    }
     private var engine: AVAudioEngine?
     private var player: AVAudioPlayerNode?
     private var encoder: IPhoneCloudVoicePCMEncoder?
@@ -1863,7 +1736,12 @@ private final class IPhoneCloudCallMediaBridge: @unchecked Sendable {
                 title: "云端音频输出恢复", fields: fields, isFailure: error != nil) }
         })
 
-    init() {
+    init(binding: @escaping @MainActor (String?) throws -> VoiceBinding,
+         credential: @escaping @MainActor () -> CloudCallControlCredentials?,
+         socket: @escaping @Sendable (URLRequest) -> any CloudMediaSocket) {
+        self.credential = credential
+        self.binding = binding
+        makeSocket = socket
         routeObserver = NotificationCenter.default.addObserver(forName: AVAudioSession.routeChangeNotification,
             object: AVAudioSession.sharedInstance(), queue: nil) { [weak self] _ in
             self?.queue.async { [weak self] in
@@ -1907,31 +1785,70 @@ private final class IPhoneCloudCallMediaBridge: @unchecked Sendable {
         // Reconnection/preparation must not erase a later speaker selection.
     }
 
-    func connect(to url: URL) async throws {
-        let lease = try RelayEgressGate.shared.admitSocket { [weak self] in
-            self?.queue.async { self?.webSocket?.cancel(with: .goingAway, reason: nil) }
+    @MainActor
+    func connect(call: IncomingVoIPCall) async throws {
+        let binding = try self.binding(call.agentID)
+        try Task.checkCancellation()
+        guard binding.verified, let credentials = credential(),
+              credentials.deviceID == binding.deviceID, credentials.relayURL == binding.relay,
+              let request = call.mediaRequest(relay: binding.relay, credential: credentials.deviceSecret) else {
+            throw IPhoneCloudCallError.mediaUnavailable
         }
+        let id = UUID()
+        let lease = try RelayEgressGate.shared.admitSocket { [weak self] in
+            self?.queue.async { [weak self] in
+                guard let self, self.connectionID == id else { return }
+                self.webSocket?.cancel(with: .goingAway, reason: nil)
+            }
+        }
+        permissionLock.withLock { permittedID = id }
         try await withCheckedThrowingContinuation {
             (continuation: CheckedContinuation<Void, Error>) in
             let gate = OneShotThrowingContinuation(continuation)
             queue.async { [weak self] in
-                guard let self else {
+                guard let self, self.isCurrentConnection(id), lease.isCurrent else {
+                    lease.close()
                     gate.resume(throwing: IPhoneCloudCallError.connectionClosed)
                     return
                 }
+                do {
+                    voice = try VoiceSession(binding: binding, call: .init(id: call.callID, uuid: call.uuid,
+                        generation: call.generation, outgoing: call.isOutgoing))
+                } catch {
+                    lease.close()
+                    gate.resume(throwing: error)
+                    return
+                }
+                lastSignal = 0
                 stopped = false
+                voiceAnswer = controlEnvelopeLocked(action: "answer", call: call)
                 relayLease = lease
-                connectionID = UUID()
+                connectionID = id
+                pendingPing = gate
                 // Bound each attempt: the default 60 s handshake timeout kept a dead
                 // Relay looking like "connecting" for minutes.
-                let socket = URLSession(configuration: .ephemeral)
-                    .webSocketTask(with: URLRequest(url: url, timeoutInterval: 8))
+                let socket = makeSocket(request)
                 webSocket = socket
-                socket.resume()
+                queue.asyncAfter(deadline: .now() + 9) { [weak self, weak socket] in
+                    guard let self, let socket, self.webSocket === socket, !self.stopped,
+                          self.voice?.authenticated != true else { return }
+                    self.failVoice()
+                }
+                let admitted = permissionLock.withLock {
+                    guard self.permittedID == id else { return false }
+                    socket.resume()
+                    return true
+                }
+                guard admitted else { closeMedia(.normalClosure); return }
                 receiveNext(socket)
-                socket.sendPing { error in
+                socket.sendPing { [weak self, weak socket] error in
+                    guard let self, let socket else {
+                        gate.resume(throwing: IPhoneCloudCallError.connectionClosed)
+                        return
+                    }
                     self.queue.async {
-                        if self.stopped || self.webSocket !== socket {
+                        if self.pendingPing === gate { self.pendingPing = nil }
+                        if !self.isCurrentConnection(id) || self.stopped || self.webSocket !== socket {
                             gate.resume(throwing: IPhoneCloudCallError.connectionClosed)
                         } else if let error {
                             gate.resume(throwing: error)
@@ -1944,68 +1861,29 @@ private final class IPhoneCloudCallMediaBridge: @unchecked Sendable {
         }
     }
 
-    func sendControl(_ envelope: CloudCallControlEnvelope) {
+    func sendHello(call: IncomingVoIPCall) {
         queue.async { [weak self] in
-            guard let self, let socket = webSocket,
-                  let data = try? JSONEncoder().encode(envelope),
-                  let text = String(data: data, encoding: .utf8) else { return }
-            traceControl(envelope, phase: "sending")
-            socket.send(.string(text)) { [weak self] error in
-                guard let error else { return }
-                self?.traceControl(envelope, phase: "send_failed",
-                                   detail: error.localizedDescription, isFailure: true)
-            }
+            guard let self, !stopped, let voice, !voice.authenticated,
+                  voice.call.uuid == call.uuid, voice.call.generation == call.generation,
+                  let hello = controlEnvelopeLocked(action: "voice_hello", call: call) else { return }
+            sendProof(voice.hello(hello))
         }
     }
 
-    func sendControl(_ action: String, call: IncomingVoIPCall) {
-        queue.async { [weak self] in
-            guard let self, let socket = webSocket,
-                  let (text, envelope) = controlText(action: action, call: call) else { return }
-            traceControl(envelope, phase: "sending")
-            socket.send(.string(text)) { [weak self] error in
-                guard let error else { return }
-                self?.traceControl(envelope, phase: "send_failed", detail: error.localizedDescription, isFailure: true)
-            }
-        }
-    }
-
-    func sendControlAndWait(_ action: String, call: IncomingVoIPCall) async {
-        await withCheckedContinuation { continuation in
-            queue.async { [weak self] in
-                guard let self, !stopped, let socket = webSocket else {
-                    continuation.resume()
-                    return
-                }
-                guard let (text, envelope) = controlText(action: action, call: call) else {
-                    continuation.resume()
-                    return
-                }
-                traceControl(envelope, phase: "sending")
-                socket.send(.string(text)) { [weak self] error in
-                    if let error {
-                        self?.traceControl(envelope, phase: "send_failed", detail: error.localizedDescription, isFailure: true)
-                    } else {
-                        self?.traceControl(envelope, phase: "socket_sent")
-                    }
-                    continuation.resume()
-                }
-            }
+    private func sendProof(_ envelope: CloudCallControlEnvelope) {
+        guard !stopped, let socket = webSocket, let voice,
+              let data = try? JSONEncoder().encode(envelope),
+              let fields = try? JSONSerialization.jsonObject(with: data) as? [String:Any],
+              let sealed = try? voice.binding.cloud().seal("control",envelope.callUUID,fields),
+              let message = try? JSONSerialization.data(withJSONObject: ["box":sealed]),
+              let text = String(data: message, encoding: .utf8) else { return }
+        submit(.string(text), to: socket) { error in
+            if error != nil { socket.cancel(with: .goingAway, reason: nil) }
         }
     }
 
     func controlEnvelope(action: String, call: IncomingVoIPCall) -> CloudCallControlEnvelope? {
         queue.sync { controlEnvelopeLocked(action: action, call: call) }
-    }
-
-    private func controlText(
-        action: String,
-        call: IncomingVoIPCall
-    ) -> (String, CloudCallControlEnvelope)? {
-        guard let envelope = controlEnvelopeLocked(action: action, call: call) else { return nil }
-        guard let data = try? JSONEncoder().encode(envelope),
-              let text = String(data: data, encoding: .utf8) else { return nil }
-        return (text, envelope)
     }
 
     private func controlEnvelopeLocked(
@@ -2032,38 +1910,13 @@ private final class IPhoneCloudCallMediaBridge: @unchecked Sendable {
             commandID: identity.commandID,
             traceID: identity.traceID
         )
+        envelope.agentID = call.agentID
         if action == "answer" {
             envelope.audioBufferVersion = 1
             envelope.audioBufferMode = jitterBuffer.policy.mode.rawValue
             envelope.audioBufferMilliseconds = jitterBuffer.policy.milliseconds
         }
         return envelope
-    }
-
-    private func traceControl(
-        _ envelope: CloudCallControlEnvelope,
-        phase: String,
-        detail: String = "",
-        isFailure: Bool = false
-    ) {
-        Task {
-            await AgentVerboseTraceRecorder.shared.recordEvent(
-                source: "APP",
-                category: "cloud-call-control",
-                phase: phase,
-                title: "通话控制 · \(envelope.action)",
-                detail: detail,
-                fields: [
-                    "action": envelope.action,
-                    "call_id": envelope.callID,
-                    "call_uuid": envelope.callUUID,
-                    "generation": String(envelope.generation),
-                    "command_id": envelope.commandID,
-                    "trace_id": envelope.traceID,
-                ],
-                isFailure: isFailure
-            )
-        }
     }
 
     func setMuted(_ muted: Bool) {
@@ -2084,6 +1937,7 @@ private final class IPhoneCloudCallMediaBridge: @unchecked Sendable {
     }
 
     private func startAudioLocked() throws {
+        guard !stopped, voice?.authenticated == true else { throw VoiceError.invalid }
         if engine?.isRunning == true { return }
         // A foreground/health retry can win the race with a route notification.
         // Dispose its stopped graph and pending recovery before replacing it.
@@ -2196,48 +2050,116 @@ private final class IPhoneCloudCallMediaBridge: @unchecked Sendable {
         lastQualityTraceAt = 0
     }
 
+    @MainActor
     func stop() {
-        queue.async { [weak self] in
-            guard let self else { return }
-            stopped = true
+        permissionLock.withLock { permittedID = nil }
+        queue.sync {
             connectionID = UUID()
-            webSocket?.cancel(with: .normalClosure, reason: nil)
-            webSocket = nil
-            relayLease?.close()
-            relayLease = nil
-            uplinkBuffer.removeAll(keepingCapacity: false)
             controlOperations.removeAll(keepingCapacity: false)
-            stopAudioLocked()
+            closeMedia(.normalClosure)
         }
     }
 
-    private func receiveNext(_ socket: URLSessionWebSocketTask) {
+    private func receiveNext(_ socket: any CloudMediaSocket) {
         socket.receive { [weak self, weak socket] result in
             guard let self, let socket else { return }
             queue.async {
-                guard !self.stopped, self.webSocket === socket else { return }
+                guard !self.stopped, self.webSocket === socket,
+                      self.isCurrentConnection(self.connectionID) else { return }
                 switch result {
                 case let .success(.data(data)):
-                    self.schedulePlayback(data)
+                    guard let pcm = try? self.voice?.open(data) else { self.failVoice(); return }
+                    self.schedulePlayback(pcm)
                     self.receiveNext(socket)
                 case let .success(.string(text)):
-                    self.consumeControl(text)
-                    self.receiveNext(socket)
+                    do { try self.consumeControl(text) }
+                    catch { self.failVoice(); return }
+                    if !self.stopped { self.receiveNext(socket) }
                 case .success:
                     self.receiveNext(socket)
                 case .failure:
-                    self.webSocket = nil
-                    self.relayLease?.close()
-                    self.relayLease = nil
-                    self.stopped = true
-                    self.onConnectionLost?(self.connectionID)
+                    self.lostConnection()
                 }
             }
         }
     }
 
-    private func consumeControl(_ text: String) {
-        guard let control = try? CloudPCMControlMessage.decode(text) else { return }
+    private func closeMedia(_ code: URLSessionWebSocketTask.CloseCode) {
+        stopped = true
+        pendingPing?.resume(throwing: IPhoneCloudCallError.connectionClosed)
+        pendingPing = nil
+        voice = nil
+        voiceAnswer = nil
+        stopAudioLocked()
+        webSocket?.cancel(with: code, reason: nil)
+        webSocket = nil
+        relayLease?.close()
+        relayLease = nil
+    }
+
+    private func lostConnection() {
+        guard !stopped else { return }
+        closeMedia(.goingAway)
+        onConnectionLost?(connectionID)
+    }
+
+    private func failVoice() {
+        guard !stopped else { return }
+        closeMedia(.policyViolation)
+        onVoiceFailure?(connectionID)
+    }
+
+    private var lastSignal: UInt64 = 0
+
+    private func consumeControl(_ wire: String) throws {
+        guard let voice, let record = try JSONSerialization.jsonObject(with: Data(wire.utf8)) as? [String:Any] else {
+            throw VoiceError.invalid
+        }
+        if let event = record["event"] as? String {
+            // Transport hints can revoke an existing connection, never transition a call.
+            if record["role"] as? String == "agent", ["peer_connected","peer_disconnected"].contains(event),
+               voice.hasChallenge { lostConnection() }
+            return
+        }
+        guard let box = record["box"] as? String else { throw VoiceError.invalid }
+        let inner = try voice.binding.cloud().open("signal", voice.call.uuid.uuidString.lowercased(), box, age: 30)
+        guard let seq = inner["sequence"] as? UInt64, seq > lastSignal,
+              inner["client"] as? String == voice.clientNonce.voiceEncoded ||
+                (inner["status"] as? String == "agent_ready" && !voice.hasChallenge) else { return }
+        let text = String(decoding: try JSONSerialization.data(withJSONObject: inner), as: UTF8.self)
+        guard let control = try CloudPCMControlMessage.decode(text),
+              control.exactlyMatches(callID: voice.call.id, uuid: voice.call.uuid, generation: voice.call.generation)
+        else { throw VoiceError.invalid }
+        lastSignal = seq
+        switch control.status {
+        case "answer_unavailable" where !voice.authenticated && !voice.call.outgoing &&
+            control.identifiesAnswer(callID: voice.call.id, uuid: voice.call.uuid, generation: voice.call.generation):
+            // Do not read another challenge while the refusal is in transit to the main actor.
+            closeMedia(.normalClosure)
+        case "voice_error": throw VoiceError.invalid
+        case "voice_challenge", "answer_ok", "active":
+            guard control.exactlyMatches(callID: voice.call.id, uuid: voice.call.uuid, generation: voice.call.generation),
+                  let fields = try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] else {
+                throw VoiceError.invalid
+            }
+            let mac = fields["voice_mac"] as? String
+            if control.status == "voice_challenge" {
+                guard let voiceAnswer else { throw VoiceError.invalid }
+                let answer = try voice.prove(voiceAnswer, fields: fields)
+                if !voice.authenticated { sendProof(answer) }
+                return
+            }
+            if control.status == "answer_ok" { try voice.acknowledge(mac) }
+            else { try voice.checkActive(mac) }
+        case "agent_ready" where voice.hasChallenge,
+             "peer_disconnected" where control.role == "agent" && voice.hasChallenge:
+            // The Android socket changed independently. Rebuild both challenges and drop old audio.
+            lostConnection()
+            return
+        case "early_media", "early_media_ready_v1", "pcm_first_frame", "pcm_stats":
+            guard voice.authenticated else { return }
+        default: break
+        }
         onControl?(control, connectionID)
     }
 
@@ -2279,28 +2201,19 @@ private final class IPhoneCloudCallMediaBridge: @unchecked Sendable {
             }
         }
         if let inFlight = uplinkSender.inFlightAt, now - inFlight >= 6 {
-            stopped = true
-            webSocket = nil
-            relayLease?.close()
-            relayLease = nil
-            socket.cancel(with: .goingAway, reason: nil)
-            onConnectionLost?(connectionID)
+            lostConnection()
             return
         }
         guard let frame = uplinkSender.next(at: now) else { return }
         let generation = uplinkGeneration
-        socket.send(.data(frame)) { [weak self, weak socket] error in
+        guard let ciphertext = try? voice?.seal(frame) else { failVoice(); return }
+        submit(.data(ciphertext), to: socket) { [weak self, weak socket] error in
             guard let self, let socket else { return }
             self.queue.async {
                 guard !self.stopped, self.webSocket === socket,
                       self.uplinkGeneration == generation else { return }
                 guard error == nil else {
-                    self.stopped = true
-                    self.webSocket = nil
-                    self.relayLease?.close()
-                    self.relayLease = nil
-                    socket.cancel(with: .goingAway, reason: nil)
-                    self.onConnectionLost?(self.connectionID)
+                    self.lostConnection()
                     return
                 }
                 self.uplinkSender.complete()
@@ -2325,7 +2238,7 @@ private final class IPhoneCloudCallMediaBridge: @unchecked Sendable {
     }
 
     private func drainPlayback() {
-        guard let player, engine?.isRunning == true else { return }
+        guard isCurrentConnection(connectionID), let player, engine?.isRunning == true else { return }
         let ready = jitterBuffer.dequeue(maxFrames: playbackWindow.availablePackets)
         for frame in ready { schedulePacket(frame.pcm, player: player) }
         if !ready.isEmpty, !player.isPlaying { player.play() }

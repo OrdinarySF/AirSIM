@@ -28,6 +28,13 @@ public final class PureLocalSMSStoreTests {
         sms.add(new JSONObject().put("delivery_id", "before-2").put("content", "fixture").put("sim_slot", "SIM 2"), true);
         assert sms.cloudPending().length() == 1;
         assert "SIM 2".equals(sms.cloudPending().getJSONObject(0).optString("sim_slot"));
+        sms.add(new JSONObject().put("delivery_id", "lan-ack").put("content", "fixture"), true);
+        sms.acknowledge(new org.json.JSONArray().put("lan-ack"));
+        assert sms.localMessages().length() == 2;
+        assert new StandaloneSMSStore(context.reopen()).cloudPending().length() == 2
+                : "LAN acknowledgement discarded a pending cloud retry";
+        sms.markCloudSent("lan-ack");
+        assert sms.cloudPending().length() == 1;
         RelayEgressGate.shared.disableAndDrain(1000);
         sms.discardCloudBacklog();
         RelayEgressGate.shared.enableAfterRestore();

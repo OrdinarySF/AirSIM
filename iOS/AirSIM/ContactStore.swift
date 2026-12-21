@@ -117,8 +117,9 @@ final class ContactStore: ObservableObject {
         self.cache = cache ?? ContactCacheStore(fileManager: fileManager)
         self.fetcher = fetcher
         // 联系人属于手机数据。模块离线或系统联系人数据库暂不可读时，先展示本机副本。
-        contacts = self.cache.load()
+        let cached = self.cache.load()
         let state = fetcher.authorizationState()
+        contacts = state == .authorized ? cached : []
         authorizationState = state
         isAuthorized = state == .authorized || state == .limited
         isLimitedAccess = state == .limited
@@ -161,14 +162,13 @@ final class ContactStore: ObservableObject {
         do {
             // 手机重启后可能先在数据保护尚未解锁时读取到空数组；每次前台刷新都重试磁盘缓存。
             let cachedContacts = cache.load()
-            if !cachedContacts.isEmpty {
-                contacts = cachedContacts
-            }
 
             let fetcher = self.fetcher
             var state = await Task.detached(priority: .userInitiated) {
                 fetcher.authorizationState()
             }.value
+            if state != .authorized { contacts = [] }
+            else if !cachedContacts.isEmpty { contacts = cachedContacts }
             authorizationState = state
             isLimitedAccess = state == .limited
 
@@ -204,9 +204,11 @@ final class ContactStore: ObservableObject {
                 errorMessage = nil
                 return
             }
-            contacts = try await Task.detached(priority: .userInitiated) {
+            let fetched = try await Task.detached(priority: .userInitiated) {
                 try fetcher.fetchAll()
             }.value
+            guard fetcher.authorizationState() == state else { contacts = []; return }
+            contacts = fetched
             guard cache.save(contacts) else {
                 errorMessage = "通讯录已读取，但保存到本机失败"
                 return
@@ -267,7 +269,7 @@ final class ContactCacheStore {
     }
 
     func load() -> [ContactStore.Contact] {
-        guard let data = try? Data(contentsOf: fileURL) else { return [] }
+        guard let data = try? PersonalFile(fileURL).read() else { return [] }
         do {
             if let snapshot = try? JSONDecoder().decode(Snapshot.self, from: data) {
                 needsNameRefresh = snapshot.nameFormatVersion != Self.nameFormatVersion
@@ -276,7 +278,6 @@ final class ContactCacheStore {
             needsNameRefresh = true
             return try JSONDecoder().decode([ContactStore.Contact].self, from: data)
         } catch {
-            Self.log("读取通讯录缓存失败：\(error.localizedDescription)")
             return []
         }
     }
@@ -286,18 +287,12 @@ final class ContactCacheStore {
         do {
             let data = try JSONEncoder().encode(Snapshot(nameFormatVersion: Self.nameFormatVersion,
                                                        contacts: contacts))
-            try data.write(to: fileURL, options: [.atomic])
+            try PersonalFile(fileURL).write(data)
             needsNameRefresh = false
             return true
         } catch {
-            Self.log("保存通讯录缓存失败：\(error.localizedDescription)")
             return false
         }
     }
 
-    private static func log(_ message: String) {
-#if DEBUG
-        print("[AirSIM Contacts] \(message)")
-#endif
-    }
 }

@@ -22,6 +22,6 @@ models += policy[policy.index('enum BluetoothIncomingCallPolicy {'):]
 PY
 # Production coordinator + identity policy; Bluetooth/audio/diagnostics are fakes.
 # This does not exercise a real radio, microphone, CallKit, or carrier call.
-xcrun swiftc -parse-as-library -module-cache-path "$OUT/cache" "$OUT/Models.swift" "$OUT/Coordinator.swift" \
+xcrun swiftc "$ROOT/Shared/PersonalStorage.swift" -parse-as-library -module-cache-path "$OUT/cache" "$OUT/Models.swift" "$OUT/Coordinator.swift" \
   "$ROOT/VoBLERecoverySmoke/Fixtures.swift" "$ROOT/VoBLERecoverySmoke/Checks.swift" -o "$OUT/checks"
 "$OUT/checks"

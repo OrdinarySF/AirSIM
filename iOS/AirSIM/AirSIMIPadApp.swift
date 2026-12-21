@@ -14,13 +14,43 @@ struct AirSIMIPadApp: App {
     @StateObject private var appUpdates: AppUpdateController
     @Environment(\.scenePhase) private var scenePhase
     private let uiTestDefaults: UserDefaults?
+    @State private var storageReady = false
+
+    private static func prepareStorage() -> Bool {
+        guard UserDefaults.standard.local.available,
+              let root = try? FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                                      appropriateFor: nil, create: true) else { return false }
+        // User records migrate on read. Include dormant files on the first launch after upgrade.
+        let history = root.appendingPathComponent("AirSIM", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: history, withIntermediateDirectories: true)
+            let files = ["call-history.json", "messages.json", "history-attention.json", "contacts.json"]
+            for url in files.map({ history.appendingPathComponent($0) }) + [root.appendingPathComponent("sms-attempts-v1")] {
+                do { _ = try PersonalFile(url).read() }
+                catch CocoaError.fileReadNoSuchFile { continue }
+            }
+            let exports = (try? FileManager.default.contentsOfDirectory(at: FileManager.default.temporaryDirectory,
+                includingPropertiesForKeys: nil))?.filter {
+                    $0.lastPathComponent.range(of: #"^AirSIM-Verbose-[0-9]+\.txt$"#, options: .regularExpression) != nil
+                } ?? []
+            for url in exports + [history.appendingPathComponent("agent-verbose-trace.json"),
+                                  root.appendingPathComponent("airsim-crash-diagnostics.json")] {
+                do { try FileManager.default.removeItem(at: url) }
+                catch CocoaError.fileNoSuchFile { continue }
+            }
+            _ = AirSIMWidgetStore().load()
+            return true
+        } catch { return false }
+    }
 
     init() {
+        _storageReady = State(initialValue: Self.prepareStorage())
 #if DEBUG && targetEnvironment(simulator)
         let fixture = SMSNavigationFixture.fromLaunchEnvironment()
         _model = StateObject(wrappedValue: fixture?.model ?? Self.productionModel)
         _appUpdates = StateObject(wrappedValue: fixture?.updates ?? AppUpdateController())
-        uiTestDefaults = fixture?.defaults
+        uiTestDefaults = fixture?.defaults ?? (ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil
+            ? nil : UserDefaults.standard)
 #else
         _model = StateObject(wrappedValue: Self.productionModel)
         _appUpdates = StateObject(wrappedValue: AppUpdateController())
@@ -48,7 +78,18 @@ struct AirSIMIPadApp: App {
 
     var body: some Scene {
         WindowGroup {
-            RootView()
+            if !storageReady && uiTestDefaults == nil {
+                VStack(spacing: 16) {
+                    Text("本机加密数据暂不可用")
+                    Text("请先解锁并重试。若仍无法读取，请保留应用及原有数据。").font(.footnote)
+                    Button("重试") { storageReady = Self.prepareStorage() }
+                }
+                .padding()
+                .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
+                    storageReady = Self.prepareStorage()
+                }
+            } else {
+                RootView()
                 .environmentObject(model)
                 .environmentObject(model.contacts)
                 .environmentObject(model.audio)
@@ -61,9 +102,12 @@ struct AirSIMIPadApp: App {
                     WatchCallCoordinator.shared.start()
                     model.start(sceneIsActive: scenePhase == .active)
                 }
+            }
         }
         .onChange(of: scenePhase) { phase in
             guard uiTestDefaults == nil else { return }
+            if !storageReady && phase == .active { storageReady = Self.prepareStorage() }
+            guard storageReady else { return }
             switch phase {
             case .active:
                 model.didBecomeActive()

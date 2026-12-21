@@ -13,7 +13,11 @@ fi
 test "$(shasum -a 256 "$JSON_JAR" | awk '{print $1}')" = 3cf6cd6892e32e2b4c1c39e0f52f5248a2f5b37646fdfbb79a66b46b618414ed
 mkdir -p "$OUT"
 "$TASK_JAVA_HOME/bin/javac" --release 17 -cp "$CRYPTO:$JSON_JAR" -d "$OUT" \
-  "$ROOT/src/com/airsim/phonecontrol/StandaloneRelayClient.java" \
+  "$ROOT/src/com/airsim/phonecontrol/RelayProof.java" "$ROOT/src/com/airsim/phonecontrol/StandaloneRelayClient.java" \
+  "$ROOT/src/com/airsim/phonecontrol/CloudSMSUploader.java" \
+  "$ROOT/src/com/airsim/phonecontrol/CloudSMSDelivery.java" \
+  "$ROOT/src/com/airsim/phonecontrol/SMSPushStatus.java" \
+  "$ROOT/test/com/airsim/phonecontrol/CloudSMSDeliveryTests.java" \
   "$ROOT/src/com/airsim/phonecontrol/RelayHTTPException.java" \
   "$ROOT/src/com/airsim/phonecontrol/RelayCommandRetryState.java" \
   "$ROOT/src/com/airsim/phonecontrol/WebSocketPeerClose.java" \
@@ -37,4 +41,5 @@ mkdir -p "$OUT"
 "$TASK_JAVA_HOME/bin/java" -ea -cp "$OUT:$CRYPTO" com.airsim.phonecontrol.PureLocalModeStoreTests
 "$TASK_JAVA_HOME/bin/java" -ea -cp "$OUT:$CRYPTO" com.airsim.phonecontrol.PureLocalModeCoordinatorTests
 "$TASK_JAVA_HOME/bin/java" -ea -cp "$OUT:$CRYPTO:$JSON_JAR" com.airsim.phonecontrol.StandaloneRelayEgressTests
+"$TASK_JAVA_HOME/bin/java" -ea -cp "$OUT:$CRYPTO:$JSON_JAR" com.airsim.phonecontrol.CloudSMSDeliveryTests
 "$TASK_JAVA_HOME/bin/java" -ea -cp "$OUT:$CRYPTO:$JSON_JAR" com.airsim.phonecontrol.PureLocalModeWireTests

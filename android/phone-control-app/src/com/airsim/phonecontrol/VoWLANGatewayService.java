@@ -62,6 +62,8 @@ public final class VoWLANGatewayService extends Service {
     private volatile NsdManager.RegistrationListener advertisement;
     private final VoWLANAdvertisementEpoch advertisementEpoch = new VoWLANAdvertisementEpoch();
     private volatile long advertisementRetryAt;
+    private long renewDiscoveryAt;
+    private java.util.List<String> advertisedPairings = java.util.List.of();
     private String lastDiagnosticState = "";
     private static volatile String currentDiagnosticState = "尚未检查";
 
@@ -75,6 +77,11 @@ public final class VoWLANGatewayService extends Service {
                 || (service != null && service.hasVoWLANCall());
     }
 
+    static boolean listening() {
+        VoWLANGatewayService service = instance;
+        return service != null && service.hasListeners();
+    }
+
     static String localListeners() {
         VoWLANGatewayService service = instance;
         VoWLANGatewaySet.Announcement live = service == null ? null : service.published;
@@ -83,6 +90,7 @@ public final class VoWLANGatewayService extends Service {
     }
 
     public static void start(Context context) {
+        if (!HostPreferences.ready()) return;
         try {
             START_GATE.request(() -> context.startForegroundService(
                     new Intent(context, VoWLANGatewayService.class)) != null);
@@ -95,6 +103,7 @@ public final class VoWLANGatewayService extends Service {
         BridgeLog.info("vowlan_service_created");
         startForeground(BridgeNotification.VOWLAN_ID, BridgeNotification.vowlan(this, "正在发现 VoWLAN 网络"),
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING);
+        if (!HostPreferences.ready()) { stopSelf(); return; }
         running = true;
         instance = this;
         START_GATE.created(this);
@@ -117,6 +126,7 @@ public final class VoWLANGatewayService extends Service {
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
+        if (!HostPreferences.ready()) return START_NOT_STICKY;
         if (intent != null && ACTION_RELOAD_SETTINGS.equals(intent.getAction())) {
             NetworkSettings.apply(this);
             reloadRequested = true;
@@ -297,6 +307,15 @@ public final class VoWLANGatewayService extends Service {
         VoWLANGatewaySet.Announcement next = gateways.reconcile(addresses, ip -> startListeners(ip, avf),
                 DirectCallOwnership::disconnectHost,
                 (host, error) -> BridgeLog.error("vowlan_listener_failed host=" + host, error));
+        if (HostProfile.PERSONAL) {
+            var ids = new java.util.ArrayList<String>();
+            for (var record : VoWLANPairingStore.records(this)) ids.add(record.id());
+            if (!ids.equals(advertisedPairings) || android.os.SystemClock.elapsedRealtime() >= renewDiscoveryAt) {
+                invalidateAdvertisementForNetworkChange();
+                advertisedPairings = ids;
+                renewDiscoveryAt = android.os.SystemClock.elapsedRealtime() + 300_000;
+            }
+        }
         if (!next.equals(published)) {
             invalidateAdvertisementForNetworkChange();
             published = next;
@@ -307,19 +326,35 @@ public final class VoWLANGatewayService extends Service {
     private void advertise(VoWLANGatewaySet.Announcement live) {
         long epoch = advertisementEpoch.begin();
         NsdServiceInfo info = new NsdServiceInfo();
-        String agentID = AndroidAgentIdentity.agentID(this);
-        String kind = RuntimeMode.isStandalone(this) ? "standalone" : "avf";
-        info.setServiceName("AirSIM-" + kind + "-" + agentID.substring(Math.max(0, agentID.length() - 8)));
-        info.setServiceType("_airsim-vowlan._tcp.");
-        info.setPort(live.primary().controlPort());
-        info.setAttribute("v", "1");
-        info.setAttribute("agent_id", agentID);
-        info.setAttribute("agent_kind", kind);
-        info.setAttribute("device_name", AndroidAgentIdentity.deviceName());
-        info.setAttribute("manufacturer", android.os.Build.MANUFACTURER);
-        info.setAttribute("model", android.os.Build.MODEL);
-        live.writeTo((key, value) -> info.setAttribute(key, value));
-        info.setAttribute("caps", "control,pcm");
+        if (HostProfile.PERSONAL) {
+            info.setServiceName("AirSIM-" + java.util.UUID.randomUUID().toString().substring(0, 8));
+            info.setServiceType("_airsim-vowlan._tcp.");
+            info.setPort(live.primary().controlPort());
+            info.setAttribute("v", "2");
+            var boxes = new java.util.ArrayList<String>();
+            for (var record : VoWLANPairingStore.records(this)) {
+                byte[] root = record.secretCopy();
+                try { boxes.add(LanDiscovery.announce(root, live)); }
+                catch (java.security.GeneralSecurityException failure) { throw new IllegalStateException(failure); }
+                finally { java.util.Arrays.fill(root, (byte)0); }
+            }
+            java.util.Collections.shuffle(boxes, new java.security.SecureRandom());
+            for (int j = 0; j < boxes.size(); ++j) info.setAttribute("r" + j, boxes.get(j));
+        } else {
+            String agentID = AndroidAgentIdentity.agentID(this);
+            String kind = RuntimeMode.isStandalone(this) ? "standalone" : "avf";
+            info.setServiceName("AirSIM-" + kind + "-" + agentID.substring(Math.max(0, agentID.length() - 8)));
+            info.setServiceType("_airsim-vowlan._tcp.");
+            info.setPort(live.primary().controlPort());
+            info.setAttribute("v", "1");
+            info.setAttribute("agent_id", agentID);
+            info.setAttribute("agent_kind", kind);
+            info.setAttribute("device_name", AndroidAgentIdentity.deviceName());
+            info.setAttribute("manufacturer", android.os.Build.MANUFACTURER);
+            info.setAttribute("model", android.os.Build.MODEL);
+            live.writeTo((key, value) -> info.setAttribute(key, value));
+            info.setAttribute("caps", "control,pcm");
+        }
         advertisement = new NsdManager.RegistrationListener() {
             @Override public void onServiceRegistered(NsdServiceInfo ignored) {
                 advertisementEpoch.completed(epoch, true);
@@ -418,6 +453,8 @@ public final class VoWLANGatewayService extends Service {
     }
 
     private void update(String detail) {
+        if (HostProfile.PERSONAL)
+            detail = hasListeners() ? "本机正在等待或处理直连请求" : "本机未开启直连";
         long now = System.currentTimeMillis();
         if (!notificationGate.shouldPublish(detail, now)) return;
         getSystemService(android.app.NotificationManager.class).notify(

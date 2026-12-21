@@ -137,9 +137,7 @@ enum PCMRoute: Equatable, Sendable {
         if let binding, case let .vowlan(_, credential) = self {
             return try VoWLANPCMHandshake.makeCall(binding: binding, credential: credential)
         }
-        switch self {
-        case let .vowlan(_, credential): return try VoWLANPCMHandshake.make(credential: credential)
-        }
+        throw VoWLANAuthError.invalidSecret
     }
 }
 
@@ -365,7 +363,10 @@ final class AudioSessionController: ObservableObject {
                 if let earlyLease { return try route.earlyMediaHandshake(earlyLease.current()) }
                 return try route.handshake(binding: callBinding)
             }
+            let root: Data
+            switch route { case let .vowlan(_, credential): root = credential.secret }
             let transport = NetworkPCMTransport(
+                root: root,
                 host: route.host,
                 port: NWEndpoint.Port(rawValue: route.port)!,
                 handshakeSequence: handshakeSequence,
@@ -1038,6 +1039,8 @@ final class NetworkPCMTransport: @unchecked Sendable {
 
     private let host: String
     private let port: NWEndpoint.Port
+    private let root: Data
+    private var records: LANRecords?
     private let handshakeSequence: PCMHandshakeSequence
     private let authorizeRecovery: RecoveryAuthorization?
     private let usesTLS: Bool
@@ -1063,7 +1066,6 @@ final class NetworkPCMTransport: @unchecked Sendable {
     private var nextStatisticsEmission: UInt64 = 0
     private var fallbackAttempted = false
 
-    private static let acknowledgement = Data("AIRSIMREADY".utf8)
     // 模块首次加载语音驱动、ACDB 校准和 D4 route session 最坏需要约 35 秒。
     private static let coldStartRetryWindow: TimeInterval = 45
     private static let earlyMediaRecoveryWindow: TimeInterval = 15
@@ -1073,6 +1075,7 @@ final class NetworkPCMTransport: @unchecked Sendable {
     }
 
     init(
+        root: Data,
         host: String,
         port: NWEndpoint.Port,
         handshakeSequence: PCMHandshakeSequence,
@@ -1086,6 +1089,7 @@ final class NetworkPCMTransport: @unchecked Sendable {
     ) {
         self.host = host
         self.port = port
+        self.root = root
         self.handshakeSequence = handshakeSequence
         self.authorizeRecovery = authorizeRecovery
         self.usesTLS = usesTLS
@@ -1127,7 +1131,11 @@ final class NetworkPCMTransport: @unchecked Sendable {
         queue.async { [self] in
             guard readyForPCM, let connection else { return }
             let attempt = generation
-            connection.send(content: pcm, completion: .contentProcessed { [weak self] error in
+            guard let wire = try? records?.frame(pcm) else {
+                retryOrFail("上行音频加密失败", attempt: attempt)
+                return
+            }
+            connection.send(content: wire, completion: .contentProcessed { [weak self] error in
                 guard let self else { return }
                 self.queue.async {
                     guard !self.stopped, self.generation == attempt else { return }
@@ -1223,51 +1231,23 @@ final class NetworkPCMTransport: @unchecked Sendable {
             retryOrFail("PCM 认证握手生成失败：\(error.localizedDescription)", attempt: attempt)
             return
         }
-        connection.send(content: handshake, completion: .contentProcessed {
-            [weak self, weak connection] error in
-            guard let self, let connection else { return }
+        records = nil
+        LANMedia.start(connection, root: root, purpose: "pcm", preface: handshake) { [weak self] records in
+            guard let self else { return }
             self.queue.async {
                 guard !self.stopped, self.generation == attempt else { return }
-                if let error {
-                    self.retryOrFail(error.localizedDescription, attempt: attempt, allowFallback: true)
-                } else {
-                    self.receiveAcknowledgement(connection, attempt: attempt)
-                }
-            }
-        })
-    }
-
-    private func receiveAcknowledgement(_ connection: NWConnection, attempt: Int) {
-        connection.receive(
-            minimumIncompleteLength: Self.acknowledgement.count,
-            maximumLength: 4_096
-        ) { [weak self, weak connection] data, _, isComplete, error in
-            guard let self, let connection else { return }
-            self.queue.async {
-                guard !self.stopped, self.generation == attempt else { return }
-                if let error {
-                    self.retryOrFail(error.localizedDescription, attempt: attempt, allowFallback: true)
+                guard let records else {
+                    self.retryOrFail("加密音频握手未完成", attempt: attempt, allowFallback: true)
                     return
                 }
-                guard var data, data.count >= Self.acknowledgement.count,
-                      data.prefix(Self.acknowledgement.count) == Self.acknowledgement else {
-                    self.retryOrFail("模块网络 PCM 握手无效", attempt: attempt, allowFallback: true)
-                    return
-                }
-                data.removeFirst(Self.acknowledgement.count)
-                let firstPCM = data
+                self.records = records
                 self.withRecoveryPermission(attempt: attempt, beforeHandshake: false) { [weak self] in
                     guard let self else { return }
-                    guard !isComplete else {
-                        self.retryOrFail("模块网络 PCM 已断开", attempt: attempt)
-                        return
-                    }
                     self.readyForPCM = true
                     self.recovering = false
                     self.retryDelay = 0.25
                     self.onEvent(.connected)
                     self.emitStatisticsIfNeeded(force: true)
-                    if !firstPCM.isEmpty { self.consumeDownlink(firstPCM) }
                     self.receiveLoop(connection, attempt: attempt)
                 }
             }
@@ -1280,7 +1260,13 @@ final class NetworkPCMTransport: @unchecked Sendable {
             guard let self, let connection else { return }
             self.queue.async {
                 guard !self.stopped, self.generation == attempt else { return }
-                if let data, !data.isEmpty { self.consumeDownlink(data) }
+                if let data, !data.isEmpty {
+                    guard let clear = try? self.records?.receive(data) else {
+                        self.retryOrFail("下行音频认证失败", attempt: attempt)
+                        return
+                    }
+                    if !clear.isEmpty { self.consumeDownlink(clear) }
+                }
                 if let error {
                     self.retryOrFail(error.localizedDescription, attempt: attempt, allowFallback: true)
                 } else if isComplete {

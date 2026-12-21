@@ -123,3 +123,5 @@ sudo apt-get -s --no-remove install 'libudev1=252.39-1~deb12u2'
 
 提交故障报告时记录：手机型号、Android/Terminal 版本、Agent 包版本、两项 `systemctl status`、脱敏 `journalctl`、两个端口的连通性和安装脚本退出码。不要附上控制 token、真实号码、短信或 PCM。
 > 2026-10-16：应用版更新为 [Apps v0.9.7.2（Android build 91）](releases/0.9.7.2.md)，推荐 Android 10–13 升级 Standalone；旧 AVF 部署可更新 Android AVF Bridge APK。Linux Debian Agent 二进制仍为 v0.4.6，本次无需重装 Linux 或修改其签名公钥。
+
+自用分支的加密云端发信限私有 Relay、Duo 219 与 Android Personal 160。升级、回退和验证见 docs/personal-encrypted-sms.md。AVF 和公开版本保持原协议。

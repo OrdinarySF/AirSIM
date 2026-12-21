@@ -38,6 +38,7 @@ public final class VoWLANPCMRelay implements Closeable {
     public synchronized int start(Inet4Address hotspot, int port, InetSocketAddress internal) throws IOException {
         if (server != null) return server.getLocalPort();
         if (internal.getPort() != 7580 || internal.getAddress() == null
+                || (HostProfile.PERSONAL && !internal.getAddress().isLoopbackAddress())
                 || !(internal.getAddress().isSiteLocalAddress() || internal.getAddress().isLoopbackAddress())) {
             throw new IllegalArgumentException("shell PCM must be loopback or AVF-private port 7580");
         }
@@ -58,9 +59,9 @@ public final class VoWLANPCMRelay implements Closeable {
                 error -> BridgeLog.error("vowlan_pcm_accept_failed", error));
     }
 
-    private void handle(Socket peer) {
+    private void handle(Socket raw) {
         String owner = UUID.randomUUID().toString();
-        boolean proxied = peer.getLocalAddress().isLoopbackAddress();
+        boolean proxied = raw.getLocalAddress().isLoopbackAddress();
         boolean acquired = false;
         Socket internal = null;
         DirectCallOwnership.Lease callLease = null;
@@ -68,21 +69,39 @@ public final class VoWLANPCMRelay implements Closeable {
         PCMRelayTelemetry.Session telemetry = null;
         PCMStats uplink = new PCMStats();
         PCMStats downlink = new PCMStats();
-        try (peer) {
-            peer.setTcpNoDelay(true);
-            peer.setSoTimeout(5_000);
-            if (!VoWLANNetworkPolicy.permitsPeer(peer.getInetAddress().getHostAddress(),
-                    peer.getLocalAddress().getHostAddress())) {
+        try (raw) {
+            raw.setTcpNoDelay(true);
+            raw.setSoTimeout(5_000);
+            if (!VoWLANNetworkPolicy.permitsPeer(raw.getInetAddress().getHostAddress(),
+                    raw.getLocalAddress().getHostAddress())) {
                 throw new SecurityException("private peer required");
+            }
+            final Socket peer;
+            final LanSession session;
+            if (HostProfile.PERSONAL) {
+                byte[] hello = new byte[LanSession.HELLO];
+                new java.io.DataInputStream(raw.getInputStream()).readFully(hello);
+                session = LanGateway.authenticate(context, hello, true);
+                raw.getOutputStream().write(session.reply);
+                peer = new com.airsim.bridge.ProtectedSocket(raw, session.records);
+            } else {
+                session = null;
+                peer = raw;
             }
             BufferedInputStream peerInput = new BufferedInputStream(peer.getInputStream());
             String line = readLine(peerInput);
+            if (session != null) {
+                session.requireCurrent();
+                if (line.startsWith("AIRSIMWATCH2 ") != LanSession.GRANT.equals(session.purpose)
+                        || line.startsWith("AIRSIMVWL1 ") != (session.companionCall != null))
+                    throw new SecurityException("wrong PCM purpose");
+            }
             if (line.startsWith("AIRSIMWATCH2 ")) {
-                handleWatch(peer, peerInput, line, owner);
+                handleWatch(peer, peerInput, line, owner, session);
                 return;
             }
             if (line.startsWith("AIRSIMEM1 ")) {
-                handleEarly(peer, peerInput, line, owner);
+                handleEarly(peer, peerInput, line, owner, session);
                 return;
             }
             long now = System.currentTimeMillis() / 1000L;
@@ -91,27 +110,45 @@ public final class VoWLANPCMRelay implements Closeable {
             VoWLANPCMProtocol.Preface legacy = bound == null ? VoWLANPCMProtocol.parse(line) : null;
             String canonical = bound != null ? VoWLANPCMProtocol.canonical(bound) : VoWLANPCMProtocol.canonical(legacy);
             String nonce = bound != null ? bound.nonce() : legacy.nonce();
-            VoWLANPairingStore.Record matched = VoWLANPairingStore.match(context,
-                    bound != null ? bound.signature() : legacy.signature(), canonical,
-                    bound != null ? bound.timestamp() : legacy.timestamp(), now);
-            if (matched == null || !replayCache.accept(nonce, now)) throw new SecurityException("authentication failed");
-            java.util.function.BooleanSupplier live = bound == null ? () -> true
-                    : () -> CallRepository.permitsPCM(bound.androidID()) && AndroidEarlyMedia.paired(context, matched.id());
-            if (bound != null && (!RuntimeMode.isStandalone(context)
-                    || !bound.agentID().equals(AndroidAgentIdentity.agentID(context)) || !live.getAsBoolean()))
+            final String pairing;
+            final String instance;
+            if (session != null && session.companionCall != null) {
+                pairing = session.owner;
+                instance = session.companionCall;
+                var record = VoWLANPairingStore.records(context).stream()
+                        .filter(r -> r.id().equals(pairing)).findFirst().orElseThrow(SecurityException::new);
+                byte[] root = record.secretCopy(), key = LanGateway.companionKey(root, instance);
+                try {
+                    if (!VoWLANAuth.verify(key, legacy.signature(), canonical, legacy.timestamp(), now))
+                        throw new SecurityException("invalid handoff");
+                } finally { Arrays.fill(root, (byte)0); Arrays.fill(key, (byte)0); }
+            } else {
+                VoWLANPairingStore.Record matched = VoWLANPairingStore.match(context,
+                        bound != null ? bound.signature() : legacy.signature(), canonical,
+                        bound != null ? bound.timestamp() : legacy.timestamp(), now);
+                if (matched == null || (session != null && !session.owner.equals(matched.id())))
+                    throw new SecurityException("authentication failed");
+                pairing = matched.id();
+                instance = bound == null ? null : bound.androidID();
+            }
+            if (!replayCache.accept(nonce, now)) throw new SecurityException("duplicate preface");
+            java.util.function.BooleanSupplier live = instance == null ? () -> true
+                    : () -> CallRepository.permitsPCM(instance) && AndroidEarlyMedia.paired(context, pairing);
+            if (!live.getAsBoolean() || (bound != null && (!RuntimeMode.isStandalone(context)
+                    || !bound.agentID().equals(AndroidAgentIdentity.agentID(context)))))
                 throw new SecurityException("original call unavailable");
             acquired = gate.tryAcquire(owner);
             if (!acquired) throw new IllegalStateException("PCM session busy");
-            callLease = bound == null ? DirectCallOwnership.begin(peer.getLocalAddress().getHostAddress())
-                    : DirectCallOwnership.beginScoped(peer.getLocalAddress().getHostAddress(), bound.androidID());
+            callLease = instance == null ? DirectCallOwnership.begin(peer.getLocalAddress().getHostAddress())
+                    : DirectCallOwnership.beginScoped(peer.getLocalAddress().getHostAddress(), instance);
             activeSession = true;
-            telemetry = PCMRelayTelemetry.begin(bound == null ? null : bound.androidID(), uplink.bytes, downlink.bytes);
-            internal = new Socket();
+            telemetry = PCMRelayTelemetry.begin(instance, uplink.bytes, downlink.bytes);
+            internal = LocalPCMSocket.create();
             if (!track(internal)) return;
             internal.connect(shellPCM, 3_000);
             internal.setSoTimeout(3_000);
             internal.setTcpNoDelay(true);
-            internal.getOutputStream().write(HandsfreeHello.duplex(internal, bound == null ? null : bound.androidID()));
+            internal.getOutputStream().write(HandsfreeHello.duplex(internal, instance));
             if (!VoWLANPCMProtocol.acceptReady(internal.getInputStream())) {
                 throw new IOException("shell PCM handshake failed");
             }
@@ -124,7 +161,7 @@ public final class VoWLANPCMRelay implements Closeable {
             peer.setSoTimeout(0);
             internal.setSoTimeout(0);
             Socket activeInternal = internal;
-            if (bound != null) {
+            if (instance != null) {
                 callGuard = new Thread(() -> {
                     try { while (!Thread.currentThread().isInterrupted() && live.getAsBoolean()) Thread.sleep(50); }
                     catch (InterruptedException ignored) { Thread.currentThread().interrupt(); }
@@ -146,7 +183,7 @@ public final class VoWLANPCMRelay implements Closeable {
             PCMRelayTelemetry.end(telemetry);
             if (callGuard != null) callGuard.interrupt();
             closeQuietly(internal);
-            sockets.remove(peer);
+            sockets.remove(raw);
             if (internal != null) sockets.remove(internal);
             if (acquired) activeSession = false;
             try {
@@ -162,16 +199,16 @@ public final class VoWLANPCMRelay implements Closeable {
         }
     }
 
-    private void handleEarly(Socket peer, BufferedInputStream input, String line, String owner) throws Exception {
+    private void handleEarly(Socket peer, BufferedInputStream input, String line, String owner, LanSession session) throws Exception {
         if (!AndroidEarlyMedia.supported(context)) throw new SecurityException("early media unsupported");
         var preface = VoWLANPCMProtocol.parseEarly(line);
         long now = System.currentTimeMillis()/1000L;
         var matched = VoWLANPairingStore.match(context, preface.signature(), VoWLANPCMProtocol.canonical(preface), preface.timestamp(), now);
-        if (matched == null || !replayCache.accept(preface.nonce(), now)) throw new SecurityException("early media authentication");
+        if (matched == null || (session != null && !session.owner.equals(matched.id())) || !replayCache.accept(preface.nonce(), now)) throw new SecurityException("early media authentication");
         String androidID = AndroidEarlyMedia.LEASES.authorize(matched.id(), preface.binding(), now);
         if (androidID == null || CallRepository.state(androidID) != android.telecom.Call.STATE_DIALING || !gate.tryAcquire(owner)) throw new SecurityException("early media expired or busy");
         String[] binding = preface.binding().split("\n", -1);
-        Socket internal = new Socket();
+        Socket internal = LocalPCMSocket.create();
         java.util.concurrent.atomic.AtomicBoolean running = new java.util.concurrent.atomic.AtomicBoolean(true);
         PCMStats stats = new PCMStats();
         Object audioOwner = new Object();
@@ -214,20 +251,20 @@ public final class VoWLANPCMRelay implements Closeable {
         }
     }
 
-    private void handleWatch(Socket peer, InputStream input, String line, String owner) throws Exception {
+    private void handleWatch(Socket peer, InputStream input, String line, String owner, LanSession session) throws Exception {
         String[] fields = line.trim().split(" ", -1);
         if (fields.length != 5) throw new SecurityException("watch preface");
         String grant = fields[1]; long timestamp = Long.parseLong(fields[2]);
         long now = System.currentTimeMillis()/1000L;
         WatchMediaGrant entry = WatchMediaSessions.media(context, grant, now, true);
-        if (entry == null) throw new SecurityException("watch grant");
+        if (entry == null || (session != null && !session.owner.equals(entry.owner))) throw new SecurityException("watch grant");
         byte[] key = WatchMediaSessions.mediaKey(context, entry);
         try {
             if (fields[3].isEmpty() || !VoWLANAuth.verify(key, fields[4], WatchMediaGrant.pcmCanonical(grant, timestamp, fields[3]), timestamp, now)
                     || !replayCache.accept(fields[3], now)) throw new SecurityException("watch authentication");
         } finally { Arrays.fill(key, (byte)0); }
         if (!gate.tryAcquire(owner)) throw new IllegalStateException("PCM session busy");
-        Socket internal = new Socket();
+        Socket internal = LocalPCMSocket.create();
         Object scope = new Object();
         java.util.concurrent.atomic.AtomicBoolean running = new java.util.concurrent.atomic.AtomicBoolean(true);
         Thread guard = new Thread(() -> {
@@ -317,7 +354,7 @@ public final class VoWLANPCMRelay implements Closeable {
     }
 
     private synchronized boolean track(Socket socket) {
-        if (server == null || server.isClosed()) { closeQuietly(socket); return false; }
+        if (server == null || server.isClosed() || sockets.size() >= 16) { closeQuietly(socket); return false; }
         sockets.add(socket);
         return true;
     }

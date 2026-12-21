@@ -71,5 +71,5 @@ precondition(record("A").endpoints.count == 3)
 print("Endpoint persistence checks passed: replacement, isolation, deletion, stale callbacks, restart, last endpoint, explicit restore, TLS separation")
 ''')
 PY
-xcrun swiftc "$OUT/Store.swift" "$OUT/Stubs.swift" "$OUT/main.swift" -o "$OUT/check"
+xcrun swiftc "$ROOT/Shared/PersonalStorage.swift" "$OUT/Store.swift" "$OUT/Stubs.swift" "$OUT/main.swift" -o "$OUT/check"
 "$OUT/check"

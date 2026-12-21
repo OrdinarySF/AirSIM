@@ -541,9 +541,10 @@ final class RecentCallDialTargetTests: XCTestCase {
         _ = await model.refreshCloudStatusForDiagnostics()
         model.numberInput = "10086"
         await model.dial(line: line)
-        XCTAssertEqual(submitted.count, 2, "A removed historical SIM uses the current dial-pad selection before submission")
-        XCTAssertEqual(submitted.last?.0, "dialpad-phone")
-        XCTAssertEqual(submitted.last?.1, "other")
+        XCTAssertEqual(submitted.count, 1, "Never submit a removed SIM on the current dial-pad phone")
+        XCTAssertNotNil(model.errorMessage)
+        let sent = await model.sendSMS(to: "123", content: "fixture", line: line)
+        XCTAssertFalse(sent)
         model.selectSIMSlot("other", for: "dialpad-phone")
         for history in [record(agent: nil), record(agent: "removed-phone"), record()] {
             let fallback = model.recentCallDialTarget(for: history)

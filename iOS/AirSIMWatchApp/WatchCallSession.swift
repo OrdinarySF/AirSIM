@@ -72,14 +72,6 @@ final class WatchCallSession: NSObject, ObservableObject {
     private var endedCallIDs = Set<String>()
     private var endedCallUUIDs = Set<UUID>()
     private var latestMirrorUpdatedAt = [String: Date]()
-    private let cloudMediaPreferenceKey = "airsim.watch.cloud-media-allowed"
-
-    private var cloudMediaAllowed: Bool {
-        WatchReliabilityPolicy.permitsCloud(
-            vowlanOnly: (Bundle.main.object(forInfoDictionaryKey: "AirSIMVoWLANCallsOnly") as? String) == "YES",
-            cachedPermission: UserDefaults.standard.bool(forKey: cloudMediaPreferenceKey))
-    }
-
     var isUIFixture: Bool {
 #if DEBUG
         ProcessInfo.processInfo.arguments.contains("--watch-ui-fixture")
@@ -162,18 +154,157 @@ final class WatchCallSession: NSObject, ObservableObject {
         return number
     }
 
-    func requestLatestState() {
-        if isUIFixture { return }
-        companionReachable = connectivity?.isReachable == true
-        guard let connectivity, connectivity.isReachable else { return }
-        connectivity.sendMessage(["action": "status", "watch_direct_version": 2], replyHandler: { [weak self] reply in
-            DispatchQueue.main.async {
-                if let routes = reply["watch_direct_routes"] as? [[String: Any]] {
-                    WatchDirectCallRoute.save(routes)
-                }
-                self?.receiveMirror(reply)
+    private let companion = CompanionChannel(.watch)
+    private var handshake: Task<Void, Error>?
+    private var linkEpoch = UUID()
+    @Published private(set) var peerRevision = UUID()
+    private var statusRequest = UUID()
+    @Published private(set) var encryptionStatus = "等待伴侣设备建立加密连接"
+
+    private func activateChannel(_ session: WCSession) throws {
+        guard session.activationState == .activated else { throw CompanionFailure.unavailable }
+        if !companion.isActive {
+            let directory = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                                         appropriateFor: nil, create: true)
+            try companion.activate(CompanionKeychain.installation(in: directory))
+            session.removeLegacyCompanionTransfers()
+        }
+    }
+
+    private func resetPeerState() {
+        peerRevision = UUID()
+        smsError = nil
+        dialRequestID = nil
+        isDialing = false
+        WatchDirectCallRoute.clear()
+        smsRequestID = UUID()
+        smsPage = nil
+        smsBusy = false
+        confirmedReadSMSKeys.removeAll()
+        latestMirrorUpdatedAt.removeAll()
+        endedCallUUIDs.removeAll()
+        endedCallIDs.removeAll()
+        pendingDialMirrors.reset()
+        pendingEndCall = nil
+        endCheckTask?.cancel()
+        hangupFeedback = nil
+        if voIPCall == nil {
+            call = WatchCallPayload(callID: "", callUUID: nil, phase: .idle, number: nil,
+                                    callerName: nil, updatedAt: Date())
+        }
+    }
+
+    /// Re-establish trust only on the live system companion session. Reachability
+    /// changes do not discard a usable binding or authorize resending an action.
+    private func ensureChannel(on session: WCSession, rotate: Bool = false) async throws {
+        try activateChannel(session)
+        if let handshake { return try await handshake.value }
+        if companionReachable && !rotate, companion.binding != nil { return }
+        let epoch = linkEpoch
+        let operation = Task { @MainActor in
+            defer { if self.linkEpoch == epoch { self.handshake = nil } }
+            try Task.checkCancellation()
+            guard epoch == self.linkEpoch else { throw CancellationError() }
+            let previous = self.companion.binding
+            let offer = try self.companion.offer(rotate: rotate)
+            let challenge = try await self.exchange(offer, on: session, timeout: 5)
+            guard epoch == self.linkEpoch, session.activationState == .activated else { throw CancellationError() }
+            let confirm = try self.companion.confirm(challenge)
+            let ready = try await self.exchange(confirm, on: session, timeout: 5)
+            guard epoch == self.linkEpoch, session.activationState == .activated else { throw CancellationError() }
+            try self.companion.finish(ready)
+            if self.companion.binding != previous {
+                if previous != nil, self.voIPCall != nil { self.finishRemoteCall(reason: .failed) }
+                self.resetPeerState()
             }
-        }, errorHandler: nil)
+            self.companionReachable = session.isReachable
+            self.encryptionStatus = "伴侣消息已加密"
+            if let token = self.pendingWatchToken ?? self.pushRegistry.pushToken(for: .voIP) {
+                self.sendWatchToken(token)
+            }
+            self.retryPendingEndDelivery()
+        }
+        handshake = operation
+        try await operation.value
+    }
+
+    func renewCompanionKeys() {
+        guard !isUIFixture, voIPCall == nil, !isDialing, pendingEndCall == nil, handshake == nil else { return }
+        guard connectivity?.isReachable == true else {
+            errorMessage = "请先连接已配对的 iPhone"
+            return
+        }
+        companionReachable = false
+        requestLatestState(rotate: true)
+    }
+
+    func requestLatestState(rotate: Bool = false) {
+        guard !isUIFixture, let session = connectivity, session.isReachable else { return }
+        let id = UUID()
+        statusRequest = id
+        Task {
+            do {
+                try await ensureChannel(on: session, rotate: rotate)
+                guard statusRequest == id else { return }
+                let reply = try await sendCompanionMessage(["action": "status", "watch_direct_version": 2,
+                    "lan_version": 1], on: session, timeout: 8)
+                guard statusRequest == id, reply["ok"] as? Bool == true else { return }
+                if let routes = reply["watch_direct_routes"] as? [[String: Any]], let binding = companion.binding {
+                    WatchDirectCallRoute.save(routes, binding: binding)
+                }
+                receiveMirror(reply)
+            } catch {
+                guard statusRequest == id else { return }
+                companionReachable = false
+                encryptionStatus = "请解锁两端并打开配套应用，重新建立加密连接"
+            }
+        }
+    }
+
+    private func secureRequest(_ payload: [String: Any], on session: WCSession,
+                               replyHandler: @escaping ([String: Any]) -> Void,
+                               errorHandler: ((Error) -> Void)?) {
+        do {
+            try activateChannel(session)
+            let sent = try companion.seal(payload, lane: .request)
+            let epoch = linkEpoch
+            session.sendMessage(sent.wire, replyHandler: { [weak self] wire in
+                Task { @MainActor in
+                    guard let self, self.linkEpoch == epoch, session.activationState == .activated,
+                          self.companion.binding == sent.binding,
+                          let response = try? self.companion.open(wire, lane: .reply, replyingTo: sent.reference)
+                    else {
+                        errorHandler?(CompanionFailure.rejected)
+                        return
+                    }
+                    replyHandler(response.payload)
+                }
+            }, errorHandler: errorHandler)
+        } catch { errorHandler?(error) }
+    }
+
+    private func exchange(_ wire: [String: Any], on session: WCSession, timeout: TimeInterval) async throws -> [String: Any] {
+        guard wire.count == 1,
+              (wire["wc1-offer"] as? Data).map({ $0.count == 32 || $0.count == 64 }) == true
+                || (wire["wc1-confirm"] as? Data)?.count == 32 else { throw CompanionFailure.rejected }
+        return try await withCheckedThrowingContinuation { continuation in
+            let gate = WatchReplyGate { continuation.resume(with: $0) }
+            session.sendMessage(wire, replyHandler: { gate.finish(.success($0)) },
+                                errorHandler: { gate.finish(.failure($0)) })
+            DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { gate.finish(.failure(WatchCompanionError.timeout)) }
+        }
+    }
+
+    private func enqueueEnd(_ payload: [String: Any], on session: WCSession) {
+        guard session.activationState == .activated,
+              let backup = try? companion.seal(payload, lane: .endBackup) else { return }
+        session.transferUserInfo(backup.wire)
+    }
+
+    private func openMirror(_ wire: [String: Any], session: WCSession) {
+        guard (try? activateChannel(session)) != nil,
+              let event = try? companion.open(wire, lane: .mirror) else { return }
+        receiveMirror(event.payload)
     }
 
     func answer() { request(answer: true) }
@@ -195,8 +326,9 @@ final class WatchCallSession: NSObject, ObservableObject {
             errorMessage = "请先允许手表使用麦克风"
             return
         }
-        guard let connectivity, connectivity.isReachable else {
-            errorMessage = "请先在附近打开已配对 iPhone 上的 AirSIM"
+        guard let connectivity, connectivity.isReachable, companionReachable else {
+            requestLatestState()
+            errorMessage = "请先在附近打开已配对 iPhone 上的 AirSIM 并等待加密连接"
             return
         }
         endCheckTask?.cancel(); hangupFeedback = nil
@@ -206,9 +338,9 @@ final class WatchCallSession: NSObject, ObservableObject {
         dialRequestID = requestID
         isDialing = true
         errorMessage = nil
-        connectivity.sendMessage([
-            "action": "dial", "request_id": requestID.uuidString, "number": number,
-        ], replyHandler: { [weak self] reply in
+        secureRequest([
+            "action": "dial", "lan_version": 1, "request_id": requestID.uuidString, "number": number,
+        ], on: connectivity, replyHandler: { [weak self] reply in
             DispatchQueue.main.async { self?.receiveDialReply(reply, requestID: requestID) }
         }, errorHandler: { [weak self] error in
             DispatchQueue.main.async {
@@ -247,7 +379,7 @@ final class WatchCallSession: NSObject, ObservableObject {
         }
         do {
             let outgoing = try WatchVoIPCall(outgoingReply: reply)
-            if case .cloud = outgoing.media, !cloudMediaAllowed { throw WatchMediaError.localRouteUnavailable }
+            if case .cloud = outgoing.media { throw WatchMediaError.localRouteUnavailable }
             guard !endedCallIDs.contains(outgoing.callID), !endedCallUUIDs.contains(outgoing.uuid) else {
                 abortCompanionDial(requestID)
                 errorMessage = "此通话已结束，未启动手表音频"
@@ -286,8 +418,8 @@ final class WatchCallSession: NSObject, ObservableObject {
     }
 
     private func abortCompanionDial(_ requestID: UUID) {
-        connectivity?.sendMessage(
-            ["action": "cancel_dial", "request_id": requestID.uuidString],
+        guard let connectivity else { return }
+        secureRequest(["action": "cancel_dial", "request_id": requestID.uuidString], on: connectivity,
             replyHandler: { _ in }, errorHandler: nil
         )
     }
@@ -370,8 +502,6 @@ final class WatchCallSession: NSObject, ObservableObject {
             audioStatus = status == "pcm_first_frame" ? "已收到安卓音频" : "VoWLAN 音频链路已连接"
             // True ringback may arrive before Android confirms answer.
             publishLocalPhase(WatchReliabilityPolicy.phaseAfterMediaReady(call.phase))
-        case "active", "answer_ok":
-            if cloudMediaAllowed { publishLocalPhase(.active) }
         case "local_failed", "answer_unavailable":
             guard let failure = WatchReliabilityPolicy.mediaFailure(status, phase: call.phase) else { break }
             audioStatus = failure.audio
@@ -407,12 +537,10 @@ final class WatchCallSession: NSObject, ObservableObject {
     }
 
     private func receiveMirror(_ dictionary: [String: Any]) {
-        if let allowed = dictionary["cloud_media_allowed"] as? Bool {
-            UserDefaults.standard.set(allowed, forKey: cloudMediaPreferenceKey)
-        }
         guard let payload = WatchCallPayload(dictionary: dictionary) else { return }
+        let revision = peerRevision
         DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
+            guard let self, self.peerRevision == revision else { return }
             // An answer can arrive before the real-time dial reply. Preserve it
             // without tombstoning the new call as answered elsewhere.
             if self.voIPCall == nil, self.isDialing, payload.phase == .active {
@@ -511,9 +639,6 @@ final class WatchCallSession: NSObject, ObservableObject {
     private func sendWatchToken(_ token: Data) {
 		pendingWatchToken = token
 		pushStatus = "Watch VoIP 已注册，正在同步 iPhone…"
-#if DEBUG
-		print("[AirSIM Watch PushKit] token 已生成；字节数=\(token.count)，WC=\(connectivity?.activationState.rawValue ?? -1)")
-#endif
         notifyCompanion(event: "watch_voip_registration", extra: [
             "watch_voip_token": token.map { String(format: "%02x", $0) }.joined(),
             "watch_bundle_id": Bundle.main.bundleIdentifier ?? "com.example.airsim.watchkitapp",
@@ -521,31 +646,17 @@ final class WatchCallSession: NSObject, ObservableObject {
     }
 
     private func notifyCompanion(event: String, extra: [String: Any]) {
-		guard let connectivity, connectivity.activationState == .activated else {
-#if DEBUG
-			print("[AirSIM Watch WC] 等待激活；event=\(event)")
-#endif
-			return
-		}
+        guard let session = connectivity, session.activationState == .activated else { return }
         var payload = extra
         payload["event"] = event
-		do {
-			try connectivity.updateApplicationContext(payload)
-		} catch {
-#if DEBUG
-			print("[AirSIM Watch WC] updateApplicationContext 失败：\(error.localizedDescription)")
-#endif
-		}
-		connectivity.transferUserInfo(payload)
-        if connectivity.isReachable {
-            connectivity.sendMessage(payload, replyHandler: nil, errorHandler: nil)
+        guard let packet = try? companion.seal(payload, lane: .update) else {
+            requestLatestState()
+            return
         }
-		if event == "watch_voip_registration" {
-			pushStatus = "Watch VoIP 已同步"
-		}
-#if DEBUG
-		print("[AirSIM Watch WC] 已发送；event=\(event)，reachable=\(connectivity.isReachable)，queued=\(connectivity.outstandingUserInfoTransfers.count)")
-#endif
+        try? session.updateApplicationContext(packet.wire)
+        session.transferUserInfo(packet.wire)
+        if session.isReachable { session.sendMessage(packet.wire, replyHandler: nil, errorHandler: nil) }
+        if event == "watch_voip_registration" { pushStatus = "Watch VoIP 已加密提交" }
     }
 
     private func recordEnded(_ callID: String, uuid: UUID? = nil, aliases: [String] = []) {
@@ -584,7 +695,7 @@ final class WatchCallSession: NSObject, ObservableObject {
             "call_id": call.callID, "call_uuid": call.uuid.uuidString]
         // Persist the scoped end before watchOS dismisses/suspends the call UI.
         // The companion deduplicates this backup against the live RPC.
-        connectivity.transferUserInfo(payload)
+        enqueueEnd(payload, on: connectivity)
         // Confirmation must not wait forever for the live RPC reply: watchOS
         // may close its call screen before that callback arrives.
         startAndroidEndCheck(call)
@@ -593,7 +704,7 @@ final class WatchCallSession: NSObject, ObservableObject {
             startAndroidEndCheck(call)
             return
         }
-        connectivity.sendMessage(payload, replyHandler: { [weak self] reply in
+        secureRequest(payload, on: connectivity, replyHandler: { [weak self] reply in
             DispatchQueue.main.async {
                 guard let self, self.hangupFeedback?.callID == call.callID,
                       self.hangupFeedback?.uuid == call.uuid else { return }
@@ -623,7 +734,7 @@ final class WatchCallSession: NSObject, ObservableObject {
                       self.hangupFeedback?.uuid == call.uuid else { return }
                 guard self.hangupFeedback?.acknowledgedAt == nil else { return }
                 self.hangupFeedback?.record(callID: call.callID, uuid: call.uuid, accepted: false, now: Date())
-                self.connectivity?.transferUserInfo(payload)
+                if let session = self.connectivity { self.enqueueEnd(payload, on: session) }
                 self.startAndroidEndCheck(call)
             }
         })
@@ -679,6 +790,12 @@ final class WatchCallSession: NSObject, ObservableObject {
 
     @MainActor private func companionRequest(_ payload: [String: Any], timeout: TimeInterval = 10) async throws -> [String: Any] {
         guard let connectivity, connectivity.isReachable else { throw WatchCompanionError.unreachable }
+        let expected = companion.binding
+        try await ensureChannel(on: connectivity)
+        try Task.checkCancellation()
+        // Never carry a draft, contact lookup or call operation across a pair change.
+        guard expected == companion.binding || (expected == nil && payload["action"] as? String == "watch_sms_list"
+                && payload["agent_id"] == nil) else { throw CompanionFailure.rejected }
         return try await sendCompanionMessage(payload, on: connectivity, timeout: timeout)
     }
 
@@ -686,7 +803,7 @@ final class WatchCallSession: NSObject, ObservableObject {
                                       timeout: TimeInterval) async throws -> [String: Any] {
         try await withCheckedThrowingContinuation { continuation in
             let gate = WatchReplyGate { continuation.resume(with: $0) }
-            connectivity.sendMessage(payload, replyHandler: { gate.finish(.success($0)) },
+            secureRequest(payload, on: connectivity, replyHandler: { gate.finish(.success($0)) },
                                      errorHandler: { gate.finish(.failure($0)) })
             DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { gate.finish(.failure(WatchCompanionError.timeout)) }
         }
@@ -829,6 +946,7 @@ extension WatchCallSession: @preconcurrency PKPushRegistryDelegate {
 
     func pushRegistry(_ registry: PKPushRegistry, didInvalidatePushTokenFor type: PKPushType) {
         guard type == .voIP else { return }
+        pendingWatchToken = nil
         notifyCompanion(event: "watch_voip_registration", extra: [
             "watch_voip_token": "",
             "watch_bundle_id": Bundle.main.bundleIdentifier ?? "com.example.airsim.watchkitapp",
@@ -843,7 +961,9 @@ extension WatchCallSession: @preconcurrency PKPushRegistryDelegate {
     ) {
         guard type == .voIP else { completion(); return }
         VoIPPushDelivery.receive(payload: payload.dictionaryPayload,
-            parse: { try WatchVoIPCall(userInfo: $0) },
+            // The watch has no authenticated cloud binding. Only the paired local
+            // handoff can supply identity. Retire old direct pushes immediately.
+            parse: { _ -> WatchVoIPCall in throw URLError(.userAuthenticationRequired) },
             report: { incoming, done in self.reportIncomingVoIPCall(incoming, completion: done) },
             reportRejected: { [provider] uuid, done in
                 let update = CallKitNumberPresentation.update(number: nil, callerName: nil, fallback: "AirSIM")
@@ -954,9 +1074,6 @@ extension WatchCallSession: @preconcurrency CXProviderDelegate {
                         self.answered = true
                         self.answerReadiness.noteMediaReady(uuid: voIPCall.uuid)
                         self.applyConfirmedAnswer()
-                        if case .cloud = voIPCall.media {
-                            self.media.sendControl("answer", call: voIPCall)
-                        }
                         action.fulfill()
                     }
                 }
@@ -989,7 +1106,7 @@ extension WatchCallSession: @preconcurrency CXProviderDelegate {
 
     private func monitorRingingCall(_ incoming: WatchVoIPCall) {
         guard directMonitor == nil, !answering, !answered, voIPCall?.isOutgoing == false,
-              let agentID = incoming.agentID, let route = WatchDirectCallRoute.load(agentID: agentID) else { return }
+              let agentID = incoming.agentID, let route = WatchDirectCallRoute.load(agentID: agentID, binding: companion.binding) else { return }
         let deadline = min(incoming.expiresAt ?? .distantFuture, Date().addingTimeInterval(45))
         directMonitor = Task { [weak self] in
             while !Task.isCancelled, Date() < deadline {
@@ -1060,7 +1177,7 @@ extension WatchCallSession: @preconcurrency CXProviderDelegate {
         let clock = ContinuousClock()
         let retryUntil = clock.now.advanced(by: .seconds(4))
         let payload: [String: Any] = [
-            "action": "watch_local_answer",
+            "action": "watch_local_answer", "lan_version": 1,
             "call_id": incoming.callID,
             "call_uuid": incoming.uuid.uuidString,
             "agent_id": incoming.agentID ?? "",
@@ -1073,10 +1190,13 @@ extension WatchCallSession: @preconcurrency CXProviderDelegate {
                 // live route. Sending gives the framework a chance to wake iPhone.
                 attempts += 1
                 do {
+                    if companion.binding == nil || handshake != nil {
+                        try await ensureChannel(on: connectivity)
+                        guard answering, voIPCall?.uuid == incoming.uuid else { throw CancellationError() }
+                    }
                     return try await sendCompanionMessage(payload, on: connectivity, timeout: 6)
                 } catch {
                     let failure = error as NSError
-                    NSLog("[AirSIM Watch] answer delivery attempt %d failed: %@/%ld", attempts, failure.domain, failure.code)
                     // Retry only when WatchConnectivity explicitly could not deliver.
                     // A reply timeout might mean Android has already accepted the call.
                     guard failure.domain == WCErrorDomain,
@@ -1099,7 +1219,6 @@ extension WatchCallSession: @preconcurrency CXProviderDelegate {
         }
         errorMessage = nil
         let started = DispatchTime.now().uptimeNanoseconds
-        NSLog("[AirSIM Watch] answer started, companion=%d", connectivity?.isReachable == true ? 1 : 0)
         beginConnectionTiming()
         do {
             try media.prepareForCallKit()
@@ -1107,7 +1226,6 @@ extension WatchCallSession: @preconcurrency CXProviderDelegate {
             publishLocalPhase(.connecting)
             let connect: (WatchCallMedia) -> Void = { [weak self] selectedMedia in
                 guard let self else { action.fail(); return }
-                NSLog("[AirSIM Watch] answer media stage after %llu ms", (DispatchTime.now().uptimeNanoseconds - started) / 1_000_000)
                 self.media.connect(to: selectedMedia, callUUID: voIPCall.uuid) { [weak self] error in
                 DispatchQueue.main.async {
                     guard let self, self.voIPCall?.uuid == voIPCall.uuid else { action.fail(); return }
@@ -1122,9 +1240,6 @@ extension WatchCallSession: @preconcurrency CXProviderDelegate {
                         self.answerReadiness.noteMediaReady(uuid: voIPCall.uuid)
                         self.applyConfirmedAnswer()
                         self.answering = false
-                        if case .cloud = selectedMedia {
-                            self.media.sendControl("answer", call: voIPCall)
-                        }
                         action.fulfill()
                     }
                 }
@@ -1141,7 +1256,7 @@ extension WatchCallSession: @preconcurrency CXProviderDelegate {
                         }
                     }
                     guard let directCall = self.voIPCall, directCall.uuid == voIPCall.uuid, answering else { return }
-                    if let agentID = directCall.agentID, let route = WatchDirectCallRoute.load(agentID: agentID),
+                    if let agentID = directCall.agentID, let route = WatchDirectCallRoute.load(agentID: agentID, binding: companion.binding),
                        let state = try? await route.status(directCall) {
                         guard self.voIPCall?.uuid == voIPCall.uuid, answering else { return }
                         if dismissRingingCallIfResolved(state) {
@@ -1163,9 +1278,6 @@ extension WatchCallSession: @preconcurrency CXProviderDelegate {
                     let reply = try await requestIncomingAnswer(voIPCall)
                     guard self.voIPCall?.uuid == voIPCall.uuid, answering else { return }
                     recordConnectionTiming("companion")
-                    if let allowed = reply["cloud_media_allowed"] as? Bool {
-                        UserDefaults.standard.set(allowed, forKey: cloudMediaPreferenceKey)
-                    }
                     guard reply["ok"] as? Bool == true,
                           reply["call_id"] as? String == voIPCall.callID,
                           (reply["call_uuid"] as? String).flatMap(UUID.init(uuidString:)) == voIPCall.uuid,
@@ -1176,19 +1288,15 @@ extension WatchCallSession: @preconcurrency CXProviderDelegate {
                     connect(.local(endpoint))
                 } catch {
                     guard self.voIPCall?.uuid == voIPCall.uuid, answering else { return }
-                    if directIncoming == nil, case .cloud = voIPCall.media, cloudMediaAllowed {
-                        connect(voIPCall.media)
+                    if case WatchCompanionError.unreachable = error {
+                        errorMessage = "接听时未能联系 AirSIM，请在 iPhone 上接听"
+                    } else if case WatchCompanionError.timeout = error {
+                        errorMessage = "iPhone 接听请求回应超时，请在 iPhone 查看通话"
                     } else {
-                        if case WatchCompanionError.unreachable = error {
-                            errorMessage = "接听时未能联系 AirSIM，请在 iPhone 上接听"
-                        } else if case WatchCompanionError.timeout = error {
-                            errorMessage = "iPhone 接听请求回应超时，请在 iPhone 查看通话"
-                        } else {
-                            errorMessage = error.localizedDescription
-                        }
-                        abandonIncomingHandoff(voIPCall)
-                        action.fail()
+                        errorMessage = error.localizedDescription
                     }
+                    abandonIncomingHandoff(voIPCall)
+                    action.fail()
                 }
             }
         } catch {
@@ -1224,8 +1332,6 @@ extension WatchCallSession: @preconcurrency CXProviderDelegate {
             sendLocalEnd(voIPCall, action: "watch_local_reject")
         } else if voIPCall.isOutgoing && !answered, let activeDialRequestID {
             abortCompanionDial(activeDialRequestID)
-        } else {
-            media.sendControl(answered || voIPCall.isOutgoing ? "end" : "reject", call: voIPCall)
         }
         publishLocalPhase(.ended)
         media.stop(); self.voIPCall = nil; answered = false; answering = false
@@ -1306,14 +1412,25 @@ extension WatchCallSession: WCSessionDelegate {
     nonisolated func sessionReachabilityDidChange(_ session: WCSession) {
         Task { @MainActor [weak self] in
             guard let self else { return }
-            self.companionReachable = session.isReachable
-            if session.isReachable {
-                self.retryPendingEndDelivery()
-                if let token = self.pendingWatchToken ?? self.pushRegistry.pushToken(for: .voIP) {
-                    self.sendWatchToken(token)
-                }
-                self.requestLatestState()
-            }
+            self.companionReachable = false
+            if session.isReachable { self.requestLatestState() }
+        }
+    }
+
+    nonisolated func sessionCompanionAppInstalledDidChange(_ session: WCSession) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.linkEpoch = UUID()
+            self.statusRequest = UUID()
+            self.handshake?.cancel()
+            self.handshake = nil
+            self.companionReachable = false
+            self.encryptionStatus = "等待重新建立伴侣加密连接"
+            // Stop only the local presentation. Never hang up another phone's call.
+            if self.voIPCall != nil { self.finishRemoteCall(reason: .failed) }
+            try? self.companion.revoke()
+            self.resetPeerState()
+            if session.isReachable { self.requestLatestState() }
         }
     }
 
@@ -1322,25 +1439,26 @@ extension WatchCallSession: WCSessionDelegate {
         Task { @MainActor [weak self] in
             guard let self else { return }
             guard activationState == .activated else {
-                self.pushStatus = "iPhone 连接尚未激活"; return
+                self.pushStatus = "iPhone 连接尚未激活"
+                return
             }
-            if let token = self.pendingWatchToken ?? self.pushRegistry.pushToken(for: .voIP) {
+            self.openMirror(session.receivedApplicationContext, session: session)
+            if !session.isReachable, self.companion.binding != nil,
+               let token = self.pendingWatchToken ?? self.pushRegistry.pushToken(for: .voIP) {
                 self.sendWatchToken(token)
             }
-            if !session.receivedApplicationContext.isEmpty { self.receiveMirror(session.receivedApplicationContext) }
-            self.retryPendingEndDelivery()
             self.requestLatestState()
         }
     }
 
     nonisolated func session(_ session: WCSession, didReceiveApplicationContext applicationContext: [String: Any]) {
-        Task { @MainActor [weak self] in self?.receiveMirror(applicationContext) }
+        Task { @MainActor [weak self] in self?.openMirror(applicationContext, session: session) }
     }
     nonisolated func session(_ session: WCSession, didReceiveUserInfo userInfo: [String: Any] = [:]) {
-        Task { @MainActor [weak self] in self?.receiveMirror(userInfo) }
+        Task { @MainActor [weak self] in self?.openMirror(userInfo, session: session) }
     }
     nonisolated func session(_ session: WCSession, didReceiveMessage message: [String: Any]) {
-        Task { @MainActor [weak self] in self?.receiveMirror(message) }
+        Task { @MainActor [weak self] in self?.openMirror(message, session: session) }
     }
 }
 
@@ -1349,7 +1467,6 @@ private final class WatchCallMediaBridge: @unchecked Sendable {
     var onStatus: ((UUID, String) -> Void)?
 
     private let queue = DispatchQueue(label: "com.example.airsim.watch-media")
-    private var webSocket: URLSessionWebSocketTask?
     private var localTransport: WatchLocalPCMTransport?
     private var engine: AVAudioEngine?
     private var player: AVAudioPlayerNode?
@@ -1361,8 +1478,6 @@ private final class WatchCallMediaBridge: @unchecked Sendable {
     private var muted = false
     private var stopped = true
     private var mediaGeneration = UUID()
-    private var callUUID: UUID?
-    private var answeringCall: WatchVoIPCall? // Media queue; used only for scoped refusal messages.
 
     func prepareForCallKit() throws {
         try AVAudioSession.sharedInstance().setCategory(.playAndRecord, mode: .voiceChat)
@@ -1378,20 +1493,11 @@ private final class WatchCallMediaBridge: @unchecked Sendable {
         queue.async { [weak self] in
             guard let self else { return }
             stopped = false
-            self.callUUID = callUUID
-            answeringCall = nil
             mediaGeneration = UUID()
             let generation = mediaGeneration
             switch media {
-            case let .cloud(url):
-                guard (Bundle.main.object(forInfoDictionaryKey: "AirSIMVoWLANCallsOnly") as? String) != "YES" else {
-                    completion(WatchMediaError.localRouteUnavailable); return
-                }
-                let socket = URLSession(configuration: .ephemeral).webSocketTask(with: url)
-                webSocket = socket
-                socket.resume()
-                receiveNext(socket)
-                socket.sendPing { error in completion(error) }
+            case .cloud:
+                completion(WatchMediaError.localRouteUnavailable)
             case let .local(endpoint):
                 var completed = false // Accessed only on the media queue.
                 var receivedFrame = false
@@ -1420,7 +1526,6 @@ private final class WatchCallMediaBridge: @unchecked Sendable {
                             if !completed { completed = true; completion(WatchMediaError.localRouteUnavailable) }
                             self.onStatus?(callUUID, "local_failed")
                             self.onRemoteEnded?(callUUID)
-                            NSLog("[AirSIM Watch PCM] %@", message)
                         }
                     }
                 )
@@ -1429,16 +1534,6 @@ private final class WatchCallMediaBridge: @unchecked Sendable {
             case .pendingLocal:
                 completion(WatchMediaError.localRouteUnavailable)
             }
-        }
-    }
-
-    func sendControl(_ action: String, call: WatchVoIPCall) {
-        guard let data = try? JSONSerialization.data(withJSONObject: call.controlMessage(action: action)),
-              let text = String(data: data, encoding: .utf8) else { return }
-        queue.async { [weak self] in
-            guard let self else { return }
-            if action == "answer", !self.stopped, self.callUUID == call.uuid { self.answeringCall = call }
-            self.webSocket?.send(.string(text)) { _ in }
         }
     }
 
@@ -1492,51 +1587,13 @@ private final class WatchCallMediaBridge: @unchecked Sendable {
         queue.async { [weak self] in
             guard let self else { return }
             stopped = true
-            answeringCall = nil
             mediaGeneration = UUID()
-            webSocket?.cancel(with: .normalClosure, reason: nil)
-            webSocket = nil
             localTransport?.stop()
             localTransport = nil
             uplinkBuffer.removeAll(keepingCapacity: false)
         }
         if Thread.isMainThread { playbackUUID = nil; stopAudio() }
         else { DispatchQueue.main.async { [weak self] in self?.playbackUUID = nil; self?.stopAudio() } }
-    }
-
-    private func receiveNext(_ socket: URLSessionWebSocketTask) {
-        socket.receive { [weak self, weak socket] result in
-            guard let self, let socket else { return }
-            queue.async {
-                guard !self.stopped, self.webSocket === socket else { return }
-                switch result {
-                case let .success(.data(data)):
-                    let owner = self.callUUID
-                    DispatchQueue.main.async {
-                        guard let owner, WatchReliabilityPolicy.acceptsMediaCallback(currentUUID: self.playbackUUID, callbackUUID: owner) else { return }
-                        self.schedulePlayback(data)
-                    }
-                    self.receiveNext(socket)
-                case let .success(.string(text)):
-                    self.consumeControl(text); self.receiveNext(socket)
-                case .success:
-                    self.receiveNext(socket)
-                case .failure:
-                    if let uuid = self.callUUID { self.onRemoteEnded?(uuid) }
-                }
-            }
-        }
-    }
-
-    private func consumeControl(_ text: String) {
-        guard let data = text.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
-        guard let status = object["status"] as? String ?? object["event"] as? String, let uuid = callUUID else { return }
-        if status == "answer_unavailable" {
-            guard let answeringCall,
-                  WatchReliabilityPolicy.matchesAnswerFailure(object, call: answeringCall) else { return }
-        }
-        onStatus?(uuid, status)
     }
 
     private func enqueueUplink(_ data: Data) {
@@ -1546,8 +1603,7 @@ private final class WatchCallMediaBridge: @unchecked Sendable {
             while uplinkBuffer.count >= 320 {
                 let frame = Data(uplinkBuffer.prefix(320))
                 uplinkBuffer.removeFirst(320)
-                if let localTransport { localTransport.send(frame) }
-                else { webSocket?.send(.data(frame)) { _ in } }
+                localTransport?.send(frame)
             }
             if uplinkBuffer.count > 2_560 { uplinkBuffer = Data(uplinkBuffer.suffix(320)) }
         }
@@ -1646,6 +1702,7 @@ private final class WatchLocalPCMTransport: @unchecked Sendable {
     private var consecutiveFailures = 0
     private var deadline = DispatchTime.now()
     private var pending = Data()
+    private var records: LANRecords?
 
     init(
         endpoint: WatchLocalPCMEndpoint,
@@ -1681,7 +1738,11 @@ private final class WatchLocalPCMTransport: @unchecked Sendable {
     func send(_ frame: Data) {
         queue.async { [self] in
             guard ready, let connection else { return }
-            connection.send(content: frame, completion: .contentProcessed { _ in })
+            guard let wire = try? records?.frame(frame) else {
+                retry("加密音频失败", attemptID: generation)
+                return
+            }
+            connection.send(content: wire, completion: .contentProcessed { _ in })
         }
     }
 
@@ -1690,6 +1751,7 @@ private final class WatchLocalPCMTransport: @unchecked Sendable {
         generation += 1
         let attemptID = generation
         ready = false
+        records = nil
         pending.removeAll(keepingCapacity: true)
         let tcp = NWProtocolTCP.Options()
         tcp.noDelay = true
@@ -1734,34 +1796,20 @@ private final class WatchLocalPCMTransport: @unchecked Sendable {
         let line = endpoint.watchGrant.map { "AIRSIMWATCH2 \($0) \(timestamp) \(nonce) \(signature)\n" }
             ?? "AIRSIMVWL1 \(timestamp) \(nonce) \(signature)\n"
         let preface = Data(line.utf8)
-        connection.send(content: preface, completion: .contentProcessed { [weak self] error in
+        LANMedia.start(connection, root: endpoint.secret, purpose: endpoint.watchGrant == nil ? "companion" : "watch-pcm",
+                       preface: preface) { [weak self] records in
             guard let self else { return }
             self.queue.async {
                 guard self.generation == attemptID, !self.stopped else { return }
-                if let error { self.retry(error.localizedDescription, attemptID: attemptID) }
-                else { self.receiveAcknowledgement(connection, attemptID: attemptID) }
-            }
-        })
-    }
-
-    private func receiveAcknowledgement(_ connection: NWConnection, attemptID: Int) {
-        let acknowledgement = Data("AIRSIMREADY".utf8)
-        connection.receive(minimumIncompleteLength: acknowledgement.count, maximumLength: 4_096) {
-            [weak self] data, _, complete, error in
-            guard let self else { return }
-            self.queue.async {
-                guard self.generation == attemptID, !self.stopped else { return }
-                guard error == nil, !complete, let data,
-                      data.count >= acknowledgement.count,
-                      data.prefix(acknowledgement.count) == acknowledgement else {
-                    self.retry("VoWLAN PCM 鉴权或音频主机未就绪", attemptID: attemptID)
+                guard let records else {
+                    self.retry("VoWLAN PCM 加密认证失败", attemptID: attemptID)
                     return
                 }
+                self.records = records
                 self.ready = true
                 self.consecutiveFailures = 0
                 self.deadline = .now() + 45
                 self.onReady()
-                self.consume(Data(data.dropFirst(acknowledgement.count)))
                 self.receiveLoop(connection, attemptID: attemptID)
             }
         }
@@ -1773,7 +1821,13 @@ private final class WatchLocalPCMTransport: @unchecked Sendable {
             guard let self else { return }
             self.queue.async {
                 guard self.generation == attemptID, !self.stopped else { return }
-                if let data { self.consume(data) }
+                if let data {
+                    guard let clear = try? self.records?.receive(data) else {
+                        self.retry("音频认证失败", attemptID: attemptID)
+                        return
+                    }
+                    self.consume(clear)
+                }
                 if let error { self.retry(error.localizedDescription, attemptID: attemptID) }
                 else if complete { self.retry("VoWLAN PCM 已断开", attemptID: attemptID) }
                 else { self.receiveLoop(connection, attemptID: attemptID) }
@@ -1834,10 +1888,12 @@ private struct WatchDirectCallRoute {
         clockOffset = offset.isFinite && abs(offset) < 86_400 ? offset : 0
     }
 
-    static func save(_ routes: [[String: Any]]) {
+    static func clear() { SecItemDelete(keychainQuery as CFDictionary) }
+
+    static func save(_ routes: [[String: Any]], binding: Data) {
         let valid = routes.prefix(8).filter { WatchDirectCallRoute($0) != nil }
         if valid.isEmpty { SecItemDelete(keychainQuery as CFDictionary); return }
-        guard let data = try? JSONSerialization.data(withJSONObject: Array(valid)) else { return }
+        guard let data = try? JSONSerialization.data(withJSONObject: ["routes": Array(valid), "binding": binding.base64EncodedString()]) else { return }
         let values: [String: Any] = [kSecValueData as String: data]
         if SecItemUpdate(keychainQuery as CFDictionary, values as CFDictionary) == errSecItemNotFound {
             var item = keychainQuery
@@ -1847,14 +1903,17 @@ private struct WatchDirectCallRoute {
         }
     }
 
-    static func load(agentID: String) -> WatchDirectCallRoute? {
+    static func load(agentID: String, binding: Data?) -> WatchDirectCallRoute? {
+        guard let binding else { return nil }
         var query = keychainQuery
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var raw: CFTypeRef?
         guard SecItemCopyMatching(query as CFDictionary, &raw) == errSecSuccess,
               let data = raw as? Data,
-              let routes = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
+              let record = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              record["binding"] as? String == binding.base64EncodedString(),
+              let routes = record["routes"] as? [[String: Any]],
               let value = routes.first(where: { $0["agent_id"] as? String == agentID }) else { return nil }
         return WatchDirectCallRoute(value)
     }
@@ -1911,12 +1970,17 @@ private struct WatchDirectCallRoute {
         request.setValue(String(timestamp), forHTTPHeaderField: "X-AirSIM-VoWLAN-Timestamp")
         request.setValue(nonce, forHTTPHeaderField: "X-AirSIM-VoWLAN-Nonce")
         request.setValue(signature(canonical), forHTTPHeaderField: "X-AirSIM-VoWLAN-Signature")
-        let (data, raw) = try await Self.session.data(for: request)
-        guard data.count < 16_384, let response = raw as? HTTPURLResponse, response.url == endpoint,
+        let (status, data) = try await LANControl.send(request, root: pcm.secret, watch: true) { outer in
+            let (bytes, raw) = try await Self.session.data(for: outer)
+            guard bytes.count < 16_512, let response = raw as? HTTPURLResponse, response.url == outer.url,
+                  response.statusCode == 200 else { throw LANError.authentication }
+            return bytes
+        }
+        guard data.count < 16_384,
               let envelope = try JSONSerialization.jsonObject(with: data) as? [String: String],
               let payload = envelope["payload"], let proof = envelope["proof"],
-              proof == signature("watch-response-v2\n\(nonce)\n\(response.statusCode)\n\(payload)"),
-              (200...299).contains(response.statusCode), let decoded = WatchMediaGrantPolicy.decode(payload),
+              proof == signature("watch-response-v2\n\(nonce)\n\(status)\n\(payload)"),
+              (200...299).contains(status), let decoded = WatchMediaGrantPolicy.decode(payload),
               let reply = try JSONSerialization.jsonObject(with: decoded) as? [String: Any],
               reply["version"] as? Int == 2, reply["agent_id"] as? String == agent,
               reply["call_id"] as? String == call.callID,

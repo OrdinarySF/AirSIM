@@ -42,6 +42,10 @@ public final class PairingServer implements Closeable {
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor();
     private volatile ServerSocket socket;
+    private volatile boolean closed;
+    private volatile Socket inFlight;
+    private static final int VERSION = HostProfile.PERSONAL ? 2 : 1;
+    private static final String PREFIX = "/pair/v" + VERSION;
     private volatile PairingSession session;
     private volatile NsdManager.RegistrationListener registration;
 
@@ -53,11 +57,13 @@ public final class PairingServer implements Closeable {
     public void start() {
         executor.execute(() -> {
             try {
-                PairingSession created = PairingSession.create(System.currentTimeMillis());
+                PairingSession created = HostProfile.PERSONAL ? PairingSession.personal(System.currentTimeMillis())
+                        : PairingSession.create(System.currentTimeMillis());
                 ServerSocket server = bindPreferred(context);
                 server.setReuseAddress(true);
                 socket = server;
                 session = created;
+                if (closed) return;
                 try { advertise(server.getLocalPort(), created); }
                 catch (RuntimeException error) { BridgeLog.error("pairing_advertisement_failed_manual_available", error); }
                 String address = manualAddresses(server.getLocalPort());
@@ -68,7 +74,8 @@ public final class PairingServer implements Closeable {
                 }, PairingSession.LIFETIME_MILLIS, TimeUnit.MILLISECONDS);
                 while (!server.isClosed() && System.currentTimeMillis() <= created.expiresAtMillis()) {
                     try (Socket peer = server.accept()) {
-                        if (handle(peer, created)) break;
+                        inFlight = peer;
+                        if (closed || handle(peer, created)) break;
                     } catch (Exception error) {
                         if (server.isClosed()) break;
                         BridgeLog.info("pairing_peer_failed reason=" + error.getClass().getSimpleName());
@@ -80,6 +87,7 @@ public final class PairingServer implements Closeable {
                     listener.onFailed(safeMessage(error));
                 }
             } finally {
+                if (session != null) session.destroy();
                 closeQuietly();
             }
         });
@@ -96,7 +104,7 @@ public final class PairingServer implements Closeable {
                     + " remote_link_local=" + remote.isLinkLocalAddress()
                     + " local_link_local=" + peer.getLocalAddress().isLinkLocalAddress()
                     + " interface=" + (localNetwork == null ? "unknown" : localNetwork.getName()));
-            respond(peer, 403, "{\"error\":\"private_network_required\"}");
+            if (!HostProfile.PERSONAL) respond(peer, 403, "{\"error\":\"private_network_required\"}");
             return false;
         }
         BufferedInputStream input = new BufferedInputStream(peer.getInputStream());
@@ -104,32 +112,37 @@ public final class PairingServer implements Closeable {
         String headerText = new String(headers, StandardCharsets.US_ASCII);
         String[] lines = headerText.split("\\r\\n");
         if (System.currentTimeMillis() > created.expiresAtMillis()) {
-            respond(peer, 410, "{\"error\":\"pairing_expired\"}");
+            if (!HostProfile.PERSONAL) respond(peer, 410, "{\"error\":\"pairing_expired\"}");
             return true;
         }
-        if (lines.length > 0 && "GET /pair/v1/info HTTP/1.1".equals(lines[0])) {
+        if (lines.length > 0 && ("GET " + PREFIX + "/info HTTP/1.1").equals(lines[0])) {
             // Same public, short-lived material as Bonjour TXT. Never reveal code or credentials.
-            JSONObject info = new JSONObject().put("product", "airsim-pair").put("version", 1)
+            JSONObject info = new JSONObject().put("product", "airsim-pair").put("version", VERSION)
                     .put("session_id", created.id()).put("server_public_key", PairingCrypto.base64URL(created.publicKey()))
                     .put("expires_at", created.expiresAtMillis())
                     .put("server_time", System.currentTimeMillis());
             // Only the Standalone Agent keeps an E2E SMS key; the AVF Linux Agent cannot (issue #24).
             JSONObject capabilities = RuntimeMode.isStandalone(context) ? E2EPairingKey.capabilities() : new JSONObject();
             info.put("capabilities", capabilities.put("pairing_client_id", 1));
+            if (HostProfile.PERSONAL) {
+                info.remove("server_time");
+                info.remove("capabilities");
+                info.put("server_proof", created.proof());
+            }
             respond(peer, 200, info.toString());
             return false;
         }
-        if (lines.length == 0 || !"POST /pair/v1/claim HTTP/1.1".equals(lines[0])) {
+        if (lines.length == 0 || !("POST " + PREFIX + "/claim HTTP/1.1").equals(lines[0])) {
             BridgeLog.info("pairing_claim_rejected reason=route");
-            respond(peer, 404, "{\"error\":\"not_found\"}");
+            if (!HostProfile.PERSONAL) respond(peer, 404, "{\"error\":\"not_found\"}");
             return false;
         }
         int length = contentLength(lines);
         byte[] body = readExactly(input, length);
         JSONObject claim = new JSONObject(new String(body, StandardCharsets.UTF_8));
-        if (claim.optInt("version") != 1 || !created.id().equals(claim.optString("session_id"))) {
+        if (claim.optInt("version") != VERSION || !created.id().equals(claim.optString("session_id"))) {
             BridgeLog.info("pairing_claim_rejected reason=session");
-            respond(peer, 400, "{\"error\":\"invalid_session\"}");
+            if (!HostProfile.PERSONAL) respond(peer, 400, "{\"error\":\"invalid_session\"}");
             return false;
         }
         byte[] plaintext;
@@ -140,26 +153,31 @@ public final class PairingServer implements Closeable {
                     System.currentTimeMillis());
         } catch (GeneralSecurityException | IllegalArgumentException error) {
             BridgeLog.info("pairing_claim_rejected reason=authentication");
-            respond(peer, 401, "{\"error\":\"pairing_auth_failed\"}");
+            if (!HostProfile.PERSONAL) respond(peer, 401, "{\"error\":\"pairing_auth_failed\"}");
             return false;
         }
         try {
+            if (closed) return true;
             // A call may start after the code was shown. Check only an authenticated
             // claim, before the first registration, SMS or VoWLAN credential write.
             // Even legacy clients update the shared Agent registration.
             if (VoWLANGatewayService.busyForPairing()) {
                 BridgeLog.info("pairing_claim_deferred reason=call_in_progress");
-                respond(peer, 409, "{\"error\":\"call_in_progress\"}");
+                receipt(peer, created, 409, "{\"error\":\"call_in_progress\"}");
                 listener.onFailed("正在通话，已保留原配对。请在通话结束后重新打开配对窗口。");
                 return true;
             }
             String registrationJSON = new String(plaintext, StandardCharsets.UTF_8);
             JSONObject registration = new JSONObject(registrationJSON);
+            boolean direct = HostProfile.PERSONAL ? Boolean.TRUE.equals(registration.remove("want_direct_route"))
+                    : claim.optBoolean("want_direct_route", false);
             String vowlanSecret = registration.optString("vowlan_secret", "");
             if (vowlanSecret.isEmpty()) throw new GeneralSecurityException("VoWLAN secret missing");
             // Removed in every mode before registerPairing: neither store nor the Relay may see it.
             byte[] e2eKey = E2EPairingKey.take(registration, RuntimeMode.isStandalone(context));
             String clientHash = VoWLANPairingStore.takeClientHash(registration);
+            if (HostProfile.PERSONAL && (clientHash.isEmpty() || PairingCrypto.decodeBase64URL(vowlanSecret).length != 32))
+                throw new GeneralSecurityException("incomplete pairing");
             registration.put("android_agent_id", AndroidAgentIdentity.agentID(context));
             registration.put("android_device_name", AndroidAgentIdentity.deviceName());
             registration.put("android_manufacturer", android.os.Build.MANUFACTURER);
@@ -169,9 +187,13 @@ public final class PairingServer implements Closeable {
             // VoWLAN HMAC 密钥只属于 Android 热点网关。Linux Agent 的 Push
             // 注册结构使用严格 JSON 解码，且无须接触该密钥，因此转发前必须移除。
             registration.remove("vowlan_secret");
-            if (e2eKey != null && !registration.optBoolean("local_mode", false)) {
+            boolean standalone = RuntimeMode.isStandalone(context);
+            if (standalone) {
                 StandaloneAgentStore.validateRegistration(registration);
-                E2EKeyStore.prepareEncryptedPairing(context, registration.optString("device_id"), registration.optString("relay_url"));
+                if (e2eKey != null && !registration.optBoolean("local_mode", false)) {
+                    E2EKeyStore.prepareEncryptedPairing(context, registration.optString("device_id"), registration.optString("relay_url"));
+                }
+                VoiceKeyStore.forget(context);
             }
             String agentResponse = new AgentClient(context).registerPairing(registration.toString());
             JSONObject response = new JSONObject(agentResponse)
@@ -190,6 +212,17 @@ public final class PairingServer implements Closeable {
                     // Each pairing replaces the key; a pairing without one turns encryption off.
                     BridgeLog.info("e2e_sms_key_cleared");
                 }
+                if (standalone) {
+                    String agentID = AndroidAgentIdentity.agentID(context);
+                    byte[] root = created.voiceRoot(deviceID, agentID);
+                    try {
+                        VoiceKeyStore.stage(context, deviceID, agentID, root);
+                        response.put("voice_version", 1);
+                    } catch (Exception unavailable) {
+                        // No advertised voice version and no usable trust. Preserve SMS and LAN pairing.
+                        BridgeLog.info("standalone_voice_key_unavailable");
+                    } finally { java.util.Arrays.fill(root, (byte) 0); }
+                }
             }
             byte[] acknowledgementSecret = PairingCrypto.decodeBase64URL(vowlanSecret);
             try {
@@ -201,7 +234,7 @@ public final class PairingServer implements Closeable {
                     + VoWLANPairingStore.records(context).size());
             VoWLANGatewayService.start(context);
             boolean gatewayListening = !VoWLANGatewayService.localListeners().isEmpty();
-            if (claim.optBoolean("want_direct_route", false)) {
+            if (direct) {
                 // Return the live gateway on this exact pairing interface, never guessed ports.
                 DirectGatewayRoutes.Ports ports = awaitDirectRoute(peer.getLocalAddress().getHostAddress());
                 gatewayListening = ports != null;
@@ -211,7 +244,7 @@ public final class PairingServer implements Closeable {
                     // Older clients require a route proof before accepting a manual pairing.
                     // New clients can save the signed receipt and discover a gateway later.
                     if (clientHash.isEmpty()) {
-                        respond(peer, 200, response.toString());
+                        receipt(peer, created, 200, response.toString());
                         listener.onFailed("密钥已保存，但直连网关未就绪，尚未完成手动配对。"
                                 + "请检查默认电话应用和 Shizuku/PCM 桥，待网关就绪后重新打开配对窗口。\n"
                                 + VoWLANGatewayService.currentDiagnosticState());
@@ -227,10 +260,11 @@ public final class PairingServer implements Closeable {
                     } finally { java.util.Arrays.fill(secret, (byte) 0); }
                 }
             }
-            respond(peer, 200, response.toString());
+            receipt(peer, created, 200, response.toString());
             listener.onSaved(localMode, !localMode && e2eKey != null, gatewayListening);
             return true;
         } finally {
+            created.destroy();
             java.util.Arrays.fill(plaintext, (byte) 0);
         }
     }
@@ -256,20 +290,21 @@ public final class PairingServer implements Closeable {
         return new ServerSocket(0);
     }
 
-    private void advertise(int port, PairingSession created) {
+    private void advertise(int port, PairingSession created) throws GeneralSecurityException {
         NsdManager manager = context.getSystemService(NsdManager.class);
         NsdServiceInfo info = new NsdServiceInfo();
         // Android NSD 的注销是异步的；用户快速重开窗口时固定服务名可能仍被
         // 系统占用并返回 ALREADY_ACTIVE。会话短 ID 保证每个一次性窗口唯一。
-        info.setServiceName("AirSIM-Samsung-" + created.id().substring(0, 8));
+        info.setServiceName("AirSIM-" + created.id().substring(0, 8));
         info.setServiceType("_airsim-pair._tcp.");
         info.setPort(port);
-        info.setAttribute("v", "1");
+        info.setAttribute("v", Integer.toString(VERSION));
+        if (HostProfile.PERSONAL) info.setAttribute("proof", created.proof());
         info.setAttribute("session", created.id());
-        info.setAttribute("pcid", "1");
+        if (!HostProfile.PERSONAL) info.setAttribute("pcid", "1");
         info.setAttribute("key", PairingCrypto.base64URL(created.publicKey()));
         info.setAttribute("expires", Long.toString(created.expiresAtMillis()));
-        if (RuntimeMode.isStandalone(context)) info.setAttribute("e2e", "1");
+        if (!HostProfile.PERSONAL && RuntimeMode.isStandalone(context)) info.setAttribute("e2e", "1");
         registration = new NsdManager.RegistrationListener() {
             @Override public void onServiceRegistered(NsdServiceInfo ignored) {}
             @Override public void onRegistrationFailed(NsdServiceInfo ignored, int code) {
@@ -320,6 +355,16 @@ public final class PairingServer implements Closeable {
             offset += count;
         }
         return output;
+    }
+
+    private static void receipt(Socket peer, PairingSession session, int status, String body) throws Exception {
+        if (!HostProfile.PERSONAL) { respond(peer, status, body); return; }
+        byte[] payload = new JSONObject(body).put("status", status).put("server_time", System.currentTimeMillis())
+                .toString().getBytes(StandardCharsets.UTF_8);
+        try {
+            respond(peer, 200, new JSONObject().put("sealed_receipt",
+                    PairingCrypto.base64URL(session.receipt(payload))).toString());
+        } finally { java.util.Arrays.fill(payload, (byte)0); }
     }
 
     private static void respond(Socket peer, int status, String json) throws IOException {
@@ -395,6 +440,9 @@ public final class PairingServer implements Closeable {
     }
 
     @Override public void close() throws IOException {
+        closed = true;
+        Socket peer = inFlight;
+        if (peer != null) peer.close();
         NsdManager.RegistrationListener active = registration;
         registration = null;
         if (active != null) {

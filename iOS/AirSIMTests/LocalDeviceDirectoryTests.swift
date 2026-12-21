@@ -943,6 +943,126 @@ final class LocalDeviceDirectoryTests: XCTestCase {
         XCTAssertEqual(Array(cursor.afterValues.prefix(3)), [AgentEventCursor.initial, 8, 2])
     }
 
+    #if targetEnvironment(simulator)
+    func testCompanionSMSBindingsAndSingleSubmission() async throws {
+        let id = "wc-" + UUID().uuidString
+        let secret = aSecret
+        let transport = WatchSMSSubmissionProbe()
+        let directory = LocalDeviceDirectory(credentials: MemoryWLANCredentials(), apiFactory: {
+            AirSIMAPI(route: $0, transport: transport)
+        }, healthTransport: { request in
+            let nonce = try XCTUnwrap(request.value(forHTTPHeaderField: "X-AirSIM-VoWLAN-Nonce"))
+            let proof = HMAC<SHA256>.authenticationCode(for: Data("AIRSIM-HEALTH1\n\(nonce)\n\(id)".utf8),
+                                                        using: SymmetricKey(data: secret))
+            let value: [String: Any] = ["ok": true, "agent_id": id, "identity_proof": E2ESMS.base64URL(Data(proof)),
+                "sim_slots": [["id": "fixture-private-account", "label": "SIM 2", "slot_index": 1, "sub_id": 73]]]
+            return .init(statusCode: 200, body: try JSONSerialization.data(withJSONObject: value))
+        })
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer {
+            directory.stop()
+            PairedAndroidDeviceStore.forget(id)
+            VoWLANPairingRecordStore.remove(agentID: id)
+            try? FileManager.default.removeItem(at: folder)
+        }
+        PairedAndroidDeviceStore.remember(.init(id: id, deviceName: "fixture-private-host", agentKind: "standalone"))
+        let endpoint = try VoWLANEndpoint(host: "10.1.2.3", controlPort: 7592, pcmPort: 7593)
+        try await directory.verifyPairing(agentID: id, endpoint: endpoint, credential: VoWLANCredential(secret: secret))
+        let store = LocalHistoryStore(directoryURL: folder)
+        let number = "5550104", content = "fixture-private-inbox"
+        XCTAssertTrue(store.saveMessages([SMSMessage(sender: number, content: content, code: nil, timestamp: Date(),
+            deliveryID: "fixture-private-delivery", direction: .incoming, sourceAgentID: id, simSlot: "SIM 2")]))
+        let model = AppModel(audioController: AudioSessionController(toneOutput: FixtureToneOutput()),
+                             localDirectory: directory, historyStore: store)
+        defer { model.stop() }
+        let coordinator = WatchCallCoordinator()
+        coordinator.configure(model: model)
+        let phone = CompanionChannel(.phone, vault: WatchFixtureVault())
+        let watch = CompanionChannel(.watch, vault: WatchFixtureVault())
+        try phone.activate(UUID())
+        try watch.activate(UUID())
+        let challenge = try XCTUnwrap(phone.enrollmentReply(watch.offer()))
+        try watch.finish(XCTUnwrap(phone.enrollmentReply(watch.confirm(challenge))))
+        func request(_ action: String, _ fields: [String: Any] = [:]) async throws -> [String: Any] {
+            var payload = fields
+            payload["action"] = action
+            payload["agent_id"] = id
+            let query = try watch.seal(payload, lane: .request)
+            var receipt: [String: Any] = [:]
+            await coordinator.receiveSecureRequest(query.wire, channel: phone, current: { true }) { receipt = $0 }
+            for envelope in [query.wire, receipt] {
+                let bytes = try PropertyListSerialization.data(fromPropertyList: envelope, format: .binary, options: 0)
+                for marker in [id, number, action, "fixture-private-", "sms_data", "slot_id", "sub_id"] {
+                    XCTAssertNil(bytes.range(of: Data(marker.utf8)))
+                }
+            }
+            if receipt.isEmpty { return [:] }
+            return try watch.open(receipt, lane: .reply, replyingTo: query.reference).payload
+        }
+        let peer = WatchSMSConversationPolicy.peer(number)
+        for action in ["watch_sms_list", "watch_sms_thread"] {
+            let response = try await request(action, ["peer": peer])
+            let page = try JSONDecoder().decode(WatchSMSPage.self, from: XCTUnwrap(response["sms_data"] as? Data))
+            let row = try XCTUnwrap(page.rows.first)
+            XCTAssertEqual(row.sender, number)
+            XCTAssertEqual(row.preview, content)
+            let response2 = try await request("watch_sms_detail", ["message_id": row.id])
+            let detail = try JSONDecoder().decode(WatchSMSDetail.self, from: XCTUnwrap(response2["sms_data"] as? Data))
+            XCTAssertEqual(detail.body, content)
+            let read = try await request("watch_sms_read", ["message_id": row.id])
+            XCTAssertEqual(read["ok"] as? Bool, true)
+        }
+        let selection = try await request("watch_sms_reply_options", ["peer": peer])
+        let options = try JSONDecoder().decode(WatchSMSReplyOptions.self, from: XCTUnwrap(selection["options"] as? Data))
+        XCTAssertEqual(options.recipient, number)
+        let slot = try XCTUnwrap(options.slots.first)
+        let requestID = UUID()
+        let submit: [String: Any] = ["peer": peer, "slot_id": slot.id, "body": "fixture-private-reply",
+            "request_id": requestID.uuidString, "expires_at": Date().addingTimeInterval(15).timeIntervalSince1970]
+        let sent = try await request("watch_sms_reply_send", submit)
+        XCTAssertEqual(sent["ok"] as? Bool, true)
+        let replay = try await request("watch_sms_reply_send", submit)
+        XCTAssertTrue(replay.isEmpty)
+        let commands = await transport.commands
+        XCTAssertEqual(commands.count, 1)
+        let command = try XCTUnwrap(commands.first)
+        XCTAssertEqual(command["request_id"], requestID.uuidString.lowercased())
+        XCTAssertEqual(command["slot"], "1")
+        XCTAssertEqual(command["subscription"], "73")
+        XCTAssertEqual(command["sim_account"], "fixture-private-account")
+        XCTAssertEqual(command["phone"], number)
+        XCTAssertEqual(command["message"], "fixture-private-reply")
+    }
+
+    func testCompanionKeychainSurvivesRestartAndDropsRemovedWatch() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let vault = CompanionKeychain(account: "fixture-" + UUID().uuidString)
+        defer { try? vault.write(nil); try? FileManager.default.removeItem(at: folder) }
+        let installation = try CompanionKeychain.installation(in: folder)
+        let watch = CompanionChannel(.watch, vault: WatchFixtureVault())
+        try watch.activate(UUID())
+        let phone = CompanionChannel(.phone, vault: vault)
+        try phone.activate(installation)
+        let challenge = try XCTUnwrap(phone.enrollmentReply(watch.offer()))
+        let confirmation = try watch.confirm(challenge)
+        try watch.finish(XCTUnwrap(phone.enrollmentReply(confirmation)))
+        let query = try watch.seal(["action": "watch_sms_thread", "peer": "private-fixture"], lane: .request)
+        XCTAssertEqual(try phone.open(query.wire, lane: .request).payload["peer"] as? String, "private-fixture")
+        phone.suspend()
+        let resumed = CompanionChannel(.phone, vault: vault)
+        try resumed.activate(CompanionKeychain.installation(in: folder))
+        XCTAssertEqual(resumed.binding, watch.binding)
+        XCTAssertThrowsError(try resumed.open(query.wire, lane: .request))
+        try FileManager.default.removeItem(at: folder)
+        let replacement = try CompanionKeychain.installation(in: folder)
+        XCTAssertNotEqual(replacement, installation)
+        try resumed.activate(replacement)
+        XCTAssertNil(resumed.binding)
+        XCTAssertNil(try vault.read())
+        XCTAssertThrowsError(try resumed.open(query.wire, lane: .request))
+    }
+    #endif
+
     func testWatchDialOwnsSourceAndBlocksSecondPhoneDial() async throws {
         let a = try AuthenticatedHealthPeer(agentID: "A", secret: aSecret)
         let b = try AuthenticatedHealthPeer(agentID: "B", secret: bSecret)
@@ -958,25 +1078,54 @@ final class LocalDeviceDirectoryTests: XCTestCase {
         defer { ConnectionModePreference.set(old); AndroidAgentBindingPreference.set(binding) }
         let model = AppModel(audioController: AudioSessionController(toneOutput: FixtureToneOutput()), localDirectory: directory)
         model.bindAndroidAgent("A")
-        let replied = expectation(description: "Watch dial reply")
-        var reply: [String: Any] = [:]
-        WatchCallCoordinator.shared.session(WCSession.default, didReceiveMessage: ["action": "dial",
-            "number": "123", "request_id": UUID().uuidString]) { value in reply = value; replied.fulfill() }
-        await fulfillment(of: [replied], timeout: 5)
+        let phone = CompanionChannel(.phone, vault: WatchFixtureVault())
+        let watch = CompanionChannel(.watch, vault: WatchFixtureVault())
+        try phone.activate(UUID())
+        try watch.activate(UUID())
+        func dispatch(_ wire: [String: Any], current: Bool = true) async -> [String: Any] {
+            var response: [String: Any] = [:]
+            await WatchCallCoordinator.shared.receiveSecureRequest(wire, channel: phone, current: { current }) {
+                response = $0
+            }
+            return response
+        }
+        let challenge = await dispatch(try watch.offer())
+        let ack = await dispatch(try watch.confirm(challenge))
+        try watch.finish(ack)
+        let original: [String: Any] = ["action": "dial", "number": "123", "lan_version": 1,
+                                       "request_id": UUID().uuidString]
+        let plain = await dispatch(original)
+        XCTAssertTrue(plain.isEmpty)
+        let outdated = try watch.seal(["action": "dial", "number": "123", "request_id": UUID().uuidString], lane: .request)
+        let refused = await dispatch(outdated.wire)
+        let denial = try watch.open(refused, lane: .reply, replyingTo: outdated.reference).payload
+        XCTAssertEqual(denial["ok"] as? Bool, false)
+        XCTAssertNil(denial["pcm_secret"])
+        let dial = try watch.seal(original, lane: .request)
+        let wrongWatch = await dispatch(dial.wire, current: false)
+        XCTAssertTrue(wrongWatch.isEmpty)
+        XCTAssertFalse(a.commands.contains { $0.path == "/api/calls/dial" })
+        let receipt = await dispatch(dial.wire)
+        XCTAssertEqual(Set(receipt.keys), ["wc1"])
+        let reply = try watch.open(receipt, lane: .reply, replyingTo: dial.reference).payload
+        let replay = await dispatch(dial.wire)
+        XCTAssertTrue(replay.isEmpty)
         XCTAssertEqual(reply["ok"] as? Bool, true)
         guard reply["ok"] as? Bool == true else { model.stop(); return }
+        let mediaKey = try XCTUnwrap(Data(base64Encoded: XCTUnwrap(reply["pcm_secret"] as? String)))
+        XCTAssertEqual(mediaKey.count, 32)
+        XCTAssertNotEqual(mediaKey, aSecret)
+        XCTAssertEqual(a.commands.filter { $0.path == "/api/calls/dial" }.count, 1)
         XCTAssertEqual(model.deviceCalls.active?.agentID, "A")
         XCTAssertEqual(model.deviceCallContext.media.owner?.agentID, "A")
         model.bindAndroidAgent("B")
         do { try await model.callKitStart(number: "123"); XCTFail("second phone dial must be rejected") }
         catch { XCTAssertEqual(error as? DeviceCallRoutingError, .busy) }
         XCTAssertFalse(b.commands.contains { $0.path == "/api/calls/dial" })
-        let ended = expectation(description: "Watch end reply")
-        WatchCallCoordinator.shared.session(WCSession.default, didReceiveMessage: ["action": "watch_local_end",
-            "call_id": reply["call_id"] ?? "", "call_uuid": reply["call_uuid"] ?? ""]) { value in
-                XCTAssertEqual(value["ok"] as? Bool, true); ended.fulfill()
-            }
-        await fulfillment(of: [ended], timeout: 3)
+        let end = try watch.seal(["action": "watch_local_end", "call_id": reply["call_id"] ?? "",
+                                  "call_uuid": reply["call_uuid"] ?? ""], lane: .request)
+        let ended = await dispatch(end.wire)
+        XCTAssertEqual(try watch.open(ended, lane: .reply, replyingTo: end.reference).payload["ok"] as? Bool, true)
         // The Watch reply acknowledges admission before the captured HTTP
         // hangup finishes. Observe backend completion before stopping the fixture.
         let endDeadline = ContinuousClock.now.advanced(by: .seconds(3))
@@ -1527,7 +1676,9 @@ final class LocalDeviceDirectoryTests: XCTestCase {
             XCTAssertNil(directory.api(for: id))
             XCTAssertFalse(directory.hasPendingPairing(agentID: id))
             XCTAssertEqual(store.load(agentID: id), forget ? nil : second)
-            XCTAssertEqual(keys.all[id], sms)
+            // A delayed proof must preserve the replacement key and must not
+            // resurrect either credential after explicit device revocation.
+            XCTAssertEqual(keys.all[id], forget ? nil : sms)
         }
     }
 
@@ -2035,5 +2186,20 @@ private actor DisplayHealthBoundary {
         case .unavailable: return .init(statusCode: 503, body: Data())
         case .invalidProof: return .init(statusCode: 200, body: Data(#"{"ok":true,"agent_id":"impostor"}"#.utf8))
         }
+    }
+}
+
+private final class WatchFixtureVault: CompanionVault {
+    private var data: Data?
+    func read() throws -> Data? { data }
+    func write(_ value: Data?) throws { data = value }
+}
+
+private actor WatchSMSSubmissionProbe: AirSIMHTTPTransport {
+    private(set) var commands = [[String: String]]()
+    func send(_ request: URLRequest, uploadFileURL: URL?) async throws -> WiredHTTPResponse {
+        guard request.url?.path == "/api/sms/send", let body = request.httpBody else { throw CancellationError() }
+        commands.append(try JSONDecoder().decode([String: String].self, from: body))
+        return .init(statusCode: 200, body: Data(#"{"sent":true,"segments":1}"#.utf8))
     }
 }

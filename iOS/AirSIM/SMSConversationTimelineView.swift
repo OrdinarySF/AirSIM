@@ -10,6 +10,7 @@ struct SMSConversationTimelineView: UIViewControllerRepresentable {
     let messages: [SMSMessage]
     let selection: SMSMessageSelection
     let locale: Locale
+    var deviceNames: [String: String] = [:]
     var topOverlayHeight: CGFloat = 0
     var bottomOverlayHeight: CGFloat = 0
     var scrollEdges: SMSScrollEdgeSource? = nil
@@ -164,7 +165,7 @@ final class SMSConversationTimelineController: UIViewController, UICollectionVie
             collection.verticalScrollIndicatorInsets.top = value.topOverlayHeight
             restore(anchor)
         }
-        let contentChanged = old.messages != value.messages
+        let contentChanged = old.messages != value.messages || old.deviceNames != value.deviceNames
         let localeChanged = old.locale != value.locale
         let selectionChanged = old.selection != value.selection
         guard contentChanged || localeChanged || selectionChanged else { return }
@@ -316,6 +317,7 @@ final class SMSConversationTimelineController: UIViewController, UICollectionVie
         let cell = collectionView.dequeueReusableCell(withReuseIdentifier: "message", for: indexPath) as! SMSConversationCell
         let item = items[indexPath.item]
         cell.configure(item, date: dates[item.id], locale: presentation.locale,
+                       device: item.message.sourceAgentID.flatMap { presentation.deviceNames[$0] },
                        isSelecting: presentation.selection.isSelecting,
                        selected: presentation.selection.selectedIDs.contains(item.id))
         cell.onCopy = { [weak self] in self?.copyMessage(item.id) }
@@ -333,6 +335,7 @@ final class SMSConversationTimelineController: UIViewController, UICollectionVie
             return CGSize(width: width, height: cached.height)
         }
         let height = SMSConversationCell.height(for: item, date: dates[item.id], width: width,
+                                               device: item.message.sourceAgentID.flatMap { presentation.deviceNames[$0] },
                                                selecting: presentation.selection.isSelecting)
         heights[item.id] = (width, presentation.selection.isSelecting, height)
         return CGSize(width: width, height: height)
@@ -391,7 +394,7 @@ final class SMSConversationTimelineController: UIViewController, UICollectionVie
 
     private func copyMessage(_ id: String) {
         guard let message = items.first(where: { $0.id == id })?.message else { return }
-        UIPasteboard.general.string = message.content
+        PersonalClipboard.copy(message.content)
     }
 
     private func beginMessageSelection(_ id: String) {
@@ -505,6 +508,7 @@ private final class SMSConversationCell: UICollectionViewCell, UIEditMenuInterac
         dateLabel.numberOfLines = 0
         detailLabel.font = UIFont.preferredFont(forTextStyle: .caption2)
         detailLabel.adjustsFontForContentSizeCategory = true
+        detailLabel.numberOfLines = 0
         detailLabel.textColor = .secondaryLabel
         body.backgroundColor = .clear
         body.delegate = self
@@ -538,7 +542,7 @@ private final class SMSConversationCell: UICollectionViewCell, UIEditMenuInterac
         onToggle = nil
     }
 
-    func configure(_ item: SMSTimelineItem, date: String?, locale: Locale, isSelecting: Bool, selected: Bool) {
+    func configure(_ item: SMSTimelineItem, date: String?, locale: Locale, device: String?, isSelecting: Bool, selected: Bool) {
         endTextSelection()
         self.item = item
         measuredWidth = 0
@@ -562,11 +566,7 @@ private final class SMSConversationCell: UICollectionViewCell, UIEditMenuInterac
         bubble.hasTail = item.showsTail
         dateLabel.text = date
         dateLabel.isHidden = !item.showsTimestamp
-        var details: [String] = []
-        details.append(SMSConversationPresentation.deliveryLabel(item.message, english: L10n.effectiveLanguage == .en))
-        if outgoing && item.showsTail { details.append(L10n.t("已发送")) }
-        detailLabel.text = details.joined(separator: " · ")
-        detailLabel.isHidden = details.isEmpty
+        detailLabel.text = Self.detail(for: item, device: device)
         detailLabel.textAlignment = outgoing ? .right : .left
         updateSelection(isSelecting: isSelecting, selected: selected)
     }
@@ -600,7 +600,7 @@ private final class SMSConversationCell: UICollectionViewCell, UIEditMenuInterac
                   in characterRange: NSRange, interaction: UITextItemInteraction) -> Bool {
         guard URL.scheme == "airsim-code", let code = highlightedCode,
               URL.lastPathComponent == code else { return true }
-        UIPasteboard.general.string = code
+        PersonalClipboard.copy(code)
         UINotificationFeedbackGenerator().notificationOccurred(.success)
         return false
     }
@@ -615,7 +615,7 @@ private final class SMSConversationCell: UICollectionViewCell, UIEditMenuInterac
             var actions: [UIMenuElement] = []
             if let code = self.highlightedCode {
                 actions.append(UIAction(title: L10n.t("复制验证码"), image: UIImage(systemName: "number")) { _ in
-                    UIPasteboard.general.string = code
+                    PersonalClipboard.copy(code)
                 })
             }
             actions += [
@@ -662,14 +662,27 @@ private final class SMSConversationCell: UICollectionViewCell, UIEditMenuInterac
         return ceil(rect.height) + 24
     }
 
-    static func height(for item: SMSTimelineItem, date: String?, width: CGFloat, selecting: Bool) -> CGFloat {
+    private static func detail(for item: SMSTimelineItem, device: String?) -> String {
+        let line = SMSConversationPresentation.deliveryLabel(item.message, english: L10n.effectiveLanguage == .en, device: device)
+        return item.message.isOutgoing && item.showsTail ? line + " · " + L10n.t("已发送") : line
+    }
+
+    private static func detailHeight(_ text: String, width: CGFloat, selecting: Bool) -> CGFloat {
+        let bounds = (text as NSString).boundingRect(
+            with: CGSize(width: max(1, width - (selecting ? 64 : 32)), height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: [.font: UIFont.preferredFont(forTextStyle: .caption2)], context: nil)
+        return ceil(bounds.height) + 5
+    }
+
+    static func height(for item: SMSTimelineItem, date: String?, width: CGFloat, device: String?, selecting: Bool) -> CGFloat {
         let bubbleWidth = Self.bubbleWidth(for: item.message.content, width: width, selecting: selecting)
         let font = UIFont.preferredFont(forTextStyle: .body)
         let rect = (item.message.content as NSString).boundingRect(with: CGSize(width: bubbleWidth - 28, height: .greatestFiniteMagnitude),
                                                                   options: [.usesLineFragmentOrigin, .usesFontLeading],
                                                                   attributes: [.font: font], context: nil)
         let dateHeight = Self.dateHeight(for: date, width: width)
-        let detailHeight: CGFloat = ceil(UIFont.preferredFont(forTextStyle: .caption2).lineHeight) + 5
+        let detailHeight = Self.detailHeight(detail(for: item, device: device), width: width, selecting: selecting)
         return dateHeight + max(font.lineHeight, ceil(rect.height)) + 20 + detailHeight + (item.showsTail ? 10 : 3)
     }
 
@@ -686,7 +699,7 @@ private final class SMSConversationCell: UICollectionViewCell, UIEditMenuInterac
         let dateHeight = measuredDateHeight
         dateLabel.frame = CGRect(x: 24, y: 8, width: max(0, width - 48), height: max(0, dateHeight - 16))
         let bubbleWidth = measuredBubbleWidth
-        let detailHeight: CGFloat = detailLabel.isHidden ? 0 : ceil(detailLabel.font.lineHeight) + 5
+        let detailHeight = Self.detailHeight(detailLabel.text ?? "", width: width, selecting: selecting)
         let bottom: CGFloat = item.showsTail ? 10 : 3
         let bubbleHeight = contentView.bounds.height - dateHeight - detailHeight - bottom
         let left: CGFloat = selecting ? 48 : 16

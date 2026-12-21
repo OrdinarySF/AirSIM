@@ -3,21 +3,39 @@ package com.airsim.phonecontrol;
 import android.content.Context;
 import android.os.Build;
 import android.telephony.SmsManager;
+import android.telephony.TelephonyManager;
 
 public final class SMSCompatibilityTests {
     public static void main(String[] args) throws Exception {
-        for (int sdk : new int[]{29, 30, 31, 32, 33, 35}) {
+        for (int sdk : new int[]{29, 30, 31, 32, 33, 34, 35, 36}) {
             Build.VERSION.SDK_INT = sdk;
             Context context = new Context();
             context.setSystemService(SmsManager.class, SmsManager.getDefault());
             context.getPackageManager().features.add("android.hardware.telephony");
-            boolean legacy = sdk < 33;
-            if (SMSCommandExecutor.supportsSystemSMS(context) != legacy) {
-                throw new AssertionError("wrong legacy SMS capability on API " + sdk);
+            var phone = new TelephonyManager();
+            phone.smsCapable = true;
+            context.setSystemService(TelephonyManager.class, phone);
+            if (!SMSCommandExecutor.supportsSystemSMS(context))
+                throw new AssertionError("SMS-capable phone missing split feature rejected on API " + sdk);
+            phone.smsCapable = false;
+            if (SMSCommandExecutor.supportsSystemSMS(context))
+                throw new AssertionError("data-only tablet accepted on API " + sdk);
+            context.setSystemService(TelephonyManager.class, null);
+            if (SMSCommandExecutor.supportsSystemSMS(context))
+                throw new AssertionError("umbrella telephony alone accepted on API " + sdk);
+            context.setSystemService(TelephonyManager.class, new TelephonyManager() {
+                @Override public boolean isSmsCapable() { throw new UnsupportedOperationException(); }
+            });
+            if (SMSCommandExecutor.supportsSystemSMS(context))
+                throw new AssertionError("unsupported telephony probe accepted on API " + sdk);
+            if (sdk >= 33) {
+                context.getPackageManager().features.add("android.hardware.telephony.messaging");
+                if (!SMSCommandExecutor.supportsSystemSMS(context)) throw new AssertionError("SMS capability missing");
             }
-            context.getPackageManager().features.add("android.hardware.telephony.messaging");
-            if (!SMSCommandExecutor.supportsSystemSMS(context)) throw new AssertionError("SMS capability missing");
-            if (SMSCommandExecutor.supportsSystemSMS(new Context())) throw new AssertionError("Wi-Fi-only accepted");
+            var wifi = new Context();
+            phone.smsCapable = true;
+            wifi.setSystemService(TelephonyManager.class, phone);
+            if (SMSCommandExecutor.supportsSystemSMS(wifi)) throw new AssertionError("Wi-Fi-only accepted");
             SmsManager manager = SMSCommandExecutor.managerForSubscription(context, 7);
             if (manager.getSubscriptionId() != 7) throw new AssertionError("wrong SIM on API " + sdk);
             manager = SMSCommandExecutor.managerForSubscription(new Context(), 9);
@@ -51,7 +69,11 @@ public final class SMSCompatibilityTests {
             throw new AssertionError("known failure must differ from unknown status");
         Context sendContext = new Context();
         sendContext.grant("android.permission.SEND_SMS");
-        sendContext.getPackageManager().features.add("android.hardware.telephony.messaging");
+        Build.VERSION.SDK_INT = 34;
+        sendContext.getPackageManager().features.add("android.hardware.telephony");
+        var redmi = new TelephonyManager();
+        redmi.smsCapable = true;
+        sendContext.setSystemService(TelephonyManager.class, redmi);
         int[] privilegedCalls = {0};
         SMSCommandExecutor.setRootSender((n,b,s) -> RootSMSPreflight.check(() -> {
             throw new java.io.IOException("no su on this phone");
@@ -76,6 +98,6 @@ public final class SMSCompatibilityTests {
         SMSCommandExecutor.setSuccessObserver(null);
         SMSCommandExecutor.setRootSender(null);
         SMSCommandExecutor.setPrivilegedSender(null);
-        System.out.println("SMSCompatibilityTests passed (API 29–35, shared executor and VoBLE fallback, no SMS sent)");
+        System.out.println("SMSCompatibilityTests passed (API 29–36, shared executor and VoBLE fallback, no SMS sent)");
     }
 }

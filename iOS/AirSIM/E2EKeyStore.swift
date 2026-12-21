@@ -70,6 +70,17 @@ struct KeychainE2EKeyStore: E2EKeyStoring {
         self.accessGroup = accessGroup?.isEmpty == false ? accessGroup : nil
     }
 
+    func activeAgents() throws -> [String] {
+        var query = try baseQuery(account: "lookup")
+        query.removeValue(forKey: kSecAttrAccount as String)
+        query[kSecReturnAttributes as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitAll
+        var items: CFTypeRef?
+        try Self.check(SecItemCopyMatching(query as CFDictionary, &items))
+        guard let records = items as? [[String: Any]], records.count <= 128 else { throw E2EKeyStoreError.unavailable }
+        return records.compactMap { $0[kSecAttrAccount as String] as? String }
+    }
+
     func record(agentID: String) throws -> E2EKeyRecord? {
         var query = try baseQuery(account: agentID)
         query[kSecReturnData as String] = true
@@ -94,7 +105,7 @@ struct KeychainE2EKeyStore: E2EKeyStoring {
             previous = nil
         }
         if let previous, previous != record {
-            var history = (try? readHistory(agentID: agentID)) ?? E2EKeyHistory()
+            var history = try readHistory(agentID: agentID)
             history.retire(previous)
             var query = try baseQuery(account: agentID)
             query[kSecAttrService as String] = Self.historyService
@@ -104,10 +115,10 @@ struct KeychainE2EKeyStore: E2EKeyStoring {
     }
 
     func decryptionRecords(agentID: String) throws -> [E2EKeyRecord] {
-        let current = try record(agentID: agentID)
+        guard let current = try record(agentID: agentID) else { return [] }
         // An unreadable optional history never blocks the valid current key.
         let older = (try? readHistory(agentID: agentID).records()) ?? []
-        return (current.map { [$0] } ?? []) + older.filter { $0 != current }
+        return [current] + older.filter { $0 != current }
     }
 
     private func readHistory(agentID: String) throws -> E2EKeyHistory {
@@ -137,6 +148,7 @@ struct KeychainE2EKeyStore: E2EKeyStoring {
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: Self.service,
             kSecAttrAccessGroup as String: accessGroup,
+            kSecAttrSynchronizable as String: false,
         ]
         SecItemDelete(query as CFDictionary)
         var history = query
@@ -158,6 +170,7 @@ struct KeychainE2EKeyStore: E2EKeyStoring {
             kSecAttrService as String: Self.service,
             kSecAttrAccount as String: account,
             kSecAttrAccessGroup as String: accessGroup,
+            kSecAttrSynchronizable as String: false,
         ]
     }
 
@@ -177,5 +190,82 @@ struct KeychainE2EKeyStore: E2EKeyStoring {
         case errSecMissingEntitlement: throw E2EKeyStoreError.unconfigured
         default: throw E2EKeyStoreError.unavailable
         }
+    }
+}
+
+/// Shared by the app and the notification service. Build 220 deleted the
+/// choice on OFF, so that case is indistinguishable from a fresh install.
+enum SMSPreviewPreference {
+    private static let lock = NSLock()
+    private static var saveFailed = false
+
+    private static func query(_ account: String) -> [String: Any]? {
+        guard let group = KeychainE2EKeyStore.shared.accessGroup,
+              !group.isEmpty, !group.contains("$(") else { return nil }
+        return [kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: "AirSIM.SMSPreview.v1", kSecAttrAccount as String: account,
+                kSecAttrAccessGroup as String: group, kSecAttrSynchronizable as String: false]
+    }
+
+    private static func add(_ value: Bool, to query: [String: Any]) -> OSStatus {
+        var item = query
+        item[kSecValueData as String] = Data([value ? 1 : 0])
+        item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        return SecItemAdd(item as CFDictionary, nil)
+    }
+
+    private static func read(_ query: [String: Any], initialize: Bool) -> Bool? {
+        var request = query
+        request[kSecReturnData as String] = true
+        var value: CFTypeRef?
+        let status = SecItemCopyMatching(request as CFDictionary, &value)
+        if status == errSecItemNotFound && initialize {
+            // A lookup can also miss an inaccessible group. Require an atomic
+            // insert and read-back. A concurrent writer's choice always wins.
+            let added = add(true, to: query)
+            guard added == errSecSuccess || added == errSecDuplicateItem else { return nil }
+            return read(query, initialize: false)
+        }
+        guard status == errSecSuccess, let bytes = value as? Data,
+              bytes.count == 1, let byte = bytes.first, byte <= 1 else { return nil }
+        return byte == 1
+    }
+
+    /// nil means unavailable, including a failed or interrupted save.
+    static var current: Bool? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !saveFailed, let choice = query("enabled"), let pending = query("pending"),
+              SecItemCopyMatching(pending as CFDictionary, nil) == errSecItemNotFound,
+              let value = read(choice, initialize: true) else { return nil }
+        // The other process may have started a write while we were reading.
+        if value && SecItemCopyMatching(pending as CFDictionary, nil) != errSecItemNotFound { return nil }
+        return value
+    }
+
+    static var enabled: Bool { current == true }
+
+    static func set(_ value: Bool) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        // Until the choice has been verified, hide in this process even if
+        // the Keychain cannot be written at all. The shared marker also hides
+        // in the extension and across a restart after an interrupted update.
+        saveFailed = true
+        guard let choice = query("enabled"), let pending = query("pending") else { return false }
+        let started = add(false, to: pending)
+        guard started == errSecSuccess || started == errSecDuplicateItem else { return false }
+        let attributes = [kSecValueData as String: Data([value ? 1 : 0])]
+        var status = SecItemUpdate(choice as CFDictionary, attributes as CFDictionary)
+        if status == errSecItemNotFound {
+            status = add(value, to: choice)
+            if status == errSecDuplicateItem {
+                status = SecItemUpdate(choice as CFDictionary, attributes as CFDictionary)
+            }
+        }
+        guard status == errSecSuccess, read(choice, initialize: false) == value,
+              SecItemDelete(pending as CFDictionary) == errSecSuccess else { return false }
+        saveFailed = false
+        return true
     }
 }

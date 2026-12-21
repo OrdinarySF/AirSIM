@@ -11,7 +11,7 @@ final class LocalPhoneStore {
   private final SharedPreferences prefs;
 
   LocalPhoneStore(Context context) {
-    prefs = context.getSharedPreferences("local_phone_ui", Context.MODE_PRIVATE);
+    prefs = HostPreferences.open(context, "local_phone_ui");
   }
 
   List<LocalPhonePresentation.Message> outgoing() {
@@ -206,6 +206,7 @@ final class LocalPhoneStore {
         JSONArray a = new JSONArray(prefs.getString("hidden_ids", "[]"));
         for (int i = 0; i < a.length(); i++) result.add(a.getString(i));
       } catch (Exception ignored) {
+        if (HostPreferences.PRIVATE) throw new IllegalStateException("SMS storage unavailable");
       }
       return result;
     }
@@ -226,6 +227,7 @@ final class LocalPhoneStore {
     try {
       return new JSONArray(prefs.getString("outgoing", "[]"));
     } catch (Exception e) {
+      if (HostPreferences.PRIVATE) throw new IllegalStateException("SMS storage unavailable");
       return new JSONArray();
     }
   }
@@ -234,6 +236,7 @@ final class LocalPhoneStore {
     try {
       return new JSONArray(prefs.getString("read_ids", "[]"));
     } catch (Exception e) {
+      if (HostPreferences.PRIVATE) throw new IllegalStateException("SMS storage unavailable");
       return new JSONArray();
     }
   }

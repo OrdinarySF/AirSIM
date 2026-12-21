@@ -84,6 +84,6 @@ final class E2EKeyStore {
     }
 
     private static SharedPreferences preferences(Context context) {
-        return context.getSharedPreferences(FILE, Context.MODE_PRIVATE);
+        return HostPreferences.open(context, FILE);
     }
 }

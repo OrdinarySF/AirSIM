@@ -358,9 +358,6 @@ final class VoBLECentralController: NSObject, ObservableObject, VoBLECentralCont
     }
 
     func start() {
-#if DEBUG
-        print("[AirSIM VoBLE Connection] start enabled=\(enabled) waitingDisconnect=\(!reconnectBarrier.permitsConnection)")
-#endif
         guard !enabled else { return }
         enabled = true
         radio.start()
@@ -467,7 +464,7 @@ final class VoBLECentralController: NSObject, ObservableObject, VoBLECentralCont
             let revision = connectionRevision
             try await pairingWorker.revoke(identity: identity)
             guard connectionRevision == revision else { return }
-            UserDefaults.standard.removeObject(forKey: peripheralPreferenceKey)
+            UserDefaults.standard.local.removeObject(forKey: peripheralPreferenceKey)
             recoverableIdentity = nil
             if resumeScanning { start() }
         } else {
@@ -501,7 +498,7 @@ final class VoBLECentralController: NSObject, ObservableObject, VoBLECentralCont
         let resumeScanning = enabled
         stop()
         recoverableIdentity = nil
-        UserDefaults.standard.removeObject(forKey: peripheralPreferenceKey)
+        UserDefaults.standard.local.removeObject(forKey: peripheralPreferenceKey)
         let revision = connectionRevision
         Task { [weak self] in
             guard let self else { return }
@@ -528,7 +525,7 @@ final class VoBLECentralController: NSObject, ObservableObject, VoBLECentralCont
             let revision = connectionRevision
             try await pairingWorker.revoke(identity: identity)
             guard connectionRevision == revision else { return }
-            UserDefaults.standard.removeObject(forKey: peripheralPreferenceKey)
+            UserDefaults.standard.local.removeObject(forKey: peripheralPreferenceKey)
             activePeer = nil
             authenticatedIdentity = nil
             recoverableIdentity = nil
@@ -554,20 +551,19 @@ final class VoBLECentralController: NSObject, ObservableObject, VoBLECentralCont
 
     /// SMS over the authenticated BLE control channel. Used by local-only
     /// modes where no VoWLAN HTTP endpoint exists but VoBLE is ready.
-    func sendSMS(to number: String, message: String, simAccount: String?) async throws -> VoBLEControlResponse {
+    func sendSMS(to number: String, message: String, simAccount: String?, requestID: UUID = UUID()) async throws -> VoBLEControlResponse {
         var fields: [String: Any] = ["number": number, "message": message]
         if let simAccount, !simAccount.isEmpty { fields["sim_account"] = simAccount }
         return try await send(command: "sms_send", callID: "",
                               generation: 0, fields: fields,
-                              timeout: .seconds(60))
+                              timeout: .seconds(60), requestID: requestID.uuidString.lowercased())
     }
 
     private func send(command: String, callID: String, generation: UInt64,
                       fields: [String: Any],
-                      timeout: Duration = .seconds(8)) async throws -> VoBLEControlResponse {
+                      timeout: Duration = .seconds(8), requestID: String = UUID().uuidString) async throws -> VoBLEControlResponse {
         guard state == .ready, let peer = activePeer, !sessionID.isEmpty,
               let controlRX else { throw VoBLECentralError.notReady }
-        let requestID = UUID().uuidString
         let timestamp = Int64(Date().timeIntervalSince1970 * 1_000)
         let nonce = try randomData(count: 12)
         var body = fields
@@ -720,15 +716,10 @@ final class VoBLECentralController: NSObject, ObservableObject, VoBLECentralCont
             // Pending connection cancellation can update the peripheral state
             // without delivering a disconnect callback. Observe the actual
             // state, never unlock the barrier just because time has elapsed.
-            for attempt in 0..<80 {
+            for _ in 0..<80 {
                 do { try await Task.sleep(for: .milliseconds(100)) }
                 catch { return }
                 guard let self, self.reconnectBarrier.disconnectingID == value.identifier else { return }
-#if DEBUG
-                if attempt == 0 {
-                    print("[AirSIM VoBLE Connection] cancellation_observed peripheralState=\(value.state.rawValue)")
-                }
-#endif
                 if self.reconnectBarrier.finishIfDisconnected(value.identifier, state: value.state) {
                     self.continueAfterCancellation()
                     return
@@ -742,9 +733,6 @@ final class VoBLECentralController: NSObject, ObservableObject, VoBLECentralCont
 
     private func continueAfterCancellation() {
         cancellationObservationTask?.cancel(); cancellationObservationTask = nil
-#if DEBUG
-        print("[AirSIM VoBLE Connection] cancellation_finished enabled=\(enabled) waitingDisconnect=\(!reconnectBarrier.permitsConnection)")
-#endif
         guard enabled, reconnectBarrier.permitsConnection else { return }
         if let (peer, restored) = queuedPeer {
             queuedPeer = nil
@@ -782,11 +770,6 @@ final class VoBLECentralController: NSObject, ObservableObject, VoBLECentralCont
             authenticatedIdentity = reducer.authenticatedIdentity
         }
         if state != reducer.state { state = reducer.state }
-#if DEBUG
-        let label: String
-        if case .failed = state { label = "failed" } else { label = String(describing: state) }
-        print("[AirSIM VoBLE Connection] state=\(label) enabled=\(enabled) waitingDisconnect=\(!reconnectBarrier.permitsConnection)")
-#endif
         let message: String?
         if case let .failed(value) = state { message = value } else { message = nil }
         if errorMessage != message { errorMessage = message }
@@ -956,7 +939,7 @@ final class VoBLECentralController: NSObject, ObservableObject, VoBLECentralCont
         activePeer = peer; authenticatedIdentity = peer.identity
         recoverableIdentity = peer.identity
         sessionID = try randomData(count: 16); replayWindow = VoBLEReplayWindow()
-        UserDefaults.standard.removeObject(forKey: peripheralPreferenceKey)
+        UserDefaults.standard.local.removeObject(forKey: peripheralPreferenceKey)
         PairedAndroidDeviceStore.rememberPeripheral(peripheral.identifier.uuidString, for: peer.identity)
         explicitPairingPeripheral = nil
         pairingAttempt = nil; pendingSAS = nil; apply(.authenticated(identity: peer.identity))

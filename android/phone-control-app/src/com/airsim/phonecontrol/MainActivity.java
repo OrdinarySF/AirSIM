@@ -494,6 +494,11 @@ public final class MainActivity extends Activity {
         pairing.setCompoundDrawablePadding(dp(8));
         pairing.setOnClickListener(ignored -> openPairingPage());
         root.addView(pairing, matchWithTop(14));
+        if (RuntimeMode.isStandalone(this)) {
+            TextView voice = secondaryButton("云端通话 · 核对或移除指纹");
+            voice.setOnClickListener(ignored -> showVoiceBinding());
+            root.addView(voice, matchWithTop(8));
+        }
 
         root.addView(sectionTitle("最近活动"), matchWithTop(22));
         LinearLayout recent = card(SURFACE, 18);
@@ -2234,6 +2239,45 @@ public final class MainActivity extends Activity {
                 && bottomBar.getVisibility() == View.VISIBLE) showPage(Page.STATUS);
     }
 
+    private void showVoiceBinding() {
+        DIAGNOSTIC_WORKER.execute(() -> {
+            try {
+                VoiceKeyStore.State state = VoiceKeyStore.state(this);
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    AlertDialog.Builder dialog = new AlertDialog.Builder(this)
+                            .setTitle(state.trusted() ? "本机已信任此通话指纹" : "云端通话待核对")
+                            .setMessage(state.fingerprint() + "\n\n请当面核对 iPhone 上的全部 8 组字符。"
+                                    + "两端都确认一致后才能使用加密云端音频。如不一致，请移除指纹并重新配对。"
+                                    + "\n\n仅保护两台设备之间的云端音频，不含运营商、局域网和蓝牙。")
+                            .setNegativeButton("关闭", null)
+                            .setNeutralButton("移除指纹", (d, w) -> new AlertDialog.Builder(this)
+                                    .setTitle("停用云端通话？")
+                                    .setMessage("正在进行的远程通话可能挂断。恢复云端通话需重新配对，短信配对会保留。")
+                                    .setPositiveButton("移除", (confirm, which) -> updateVoiceBinding(null))
+                                    .setNegativeButton("取消", null).show());
+                    if (!state.trusted()) dialog.setPositiveButton("8 组一致，信任", (d, w) ->
+                            updateVoiceBinding(state.fingerprint()));
+                    dialog.show();
+                });
+            } catch (Exception missing) {
+                runOnUiThread(() -> toast("云端通话密钥不可用。请解锁后用新版 iPhone 客户端重新配对，再核对指纹。"));
+            }
+        });
+    }
+
+    private void updateVoiceBinding(String fingerprint) {
+        DIAGNOSTIC_WORKER.execute(() -> {
+            try {
+                if (fingerprint == null) VoiceKeyStore.forget(this);
+                else VoiceKeyStore.trust(this, fingerprint);
+                runOnUiThread(() -> toast(fingerprint == null ? "云端通话指纹已移除" : "本机已信任，请在 iPhone 上确认相同指纹"));
+            } catch (Exception changed) {
+                runOnUiThread(() -> toast("无法更新通话指纹，请重新配对并核对"));
+            }
+        });
+    }
+
     private void startPairing() {
         stopPairingServer();
         if (pairingStatus != null) pairingStatus.setText("正在检查局域网并生成临时密钥…");
@@ -2265,6 +2309,7 @@ public final class MainActivity extends Activity {
                     if (pairingCountdownView != null) pairingCountdownView.setText("请在 iPhone 上确认配对结果");
                     if (pairingStatus != null) pairingStatus.setText(MainScreenPresentation.pairingSummary(
                             localMode, smsKeySaved, gatewayListening));
+                    if (!localMode && RuntimeMode.isStandalone(MainActivity.this)) showVoiceBinding();
                     refreshAgent();
                 });
             }

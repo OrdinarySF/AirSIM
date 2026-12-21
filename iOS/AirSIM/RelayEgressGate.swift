@@ -40,7 +40,7 @@ final class RelayEgressGate: @unchecked Sendable {
     }
 
     func send(_ request: URLRequest, using session: URLSession) async throws -> (Data, URLResponse) {
-        try await send(request, transport: { try await session.data(for: $0) })
+        try await send(request, transport: { try await session.data(for: $0, delegate: NoRedirectDelegate.shared) })
     }
 
     private func send(_ request: URLRequest, transport: @escaping Transport) async throws -> (Data, URLResponse) {
@@ -108,7 +108,7 @@ final class RelayEgressGate: @unchecked Sendable {
     }
 }
 
-private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     static let shared = NoRedirectDelegate()
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     willPerformHTTPRedirection response: HTTPURLResponse,

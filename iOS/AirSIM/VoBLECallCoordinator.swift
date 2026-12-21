@@ -204,11 +204,11 @@ final class VoBLECallCoordinator {
             guard !Task.isCancelled, pendingOutgoing?.token == token, reducer.current == nil else {
                 throw CancellationError()
             }
-            let stored = UInt64(max(0, defaults.integer(forKey: generationKey)))
+            let stored = UInt64(max(0, defaults.local.integer(forKey: generationKey)))
             let previous = max(stored, floor)
             guard previous < UInt64(Int.max) else { throw VoBLECentralError.invalidResponse }
             let generation = previous + 1
-            defaults.set(Int(generation), forKey: generationKey)
+            defaults.local.set(Int(generation), forKey: generationKey)
             await traceRecorder.recordEvent(source: "APP", category: "voble", phase: "generation_sync",
                 title: "蓝牙拨号序号已同步", fields: ["peer_floor": String(floor), "generation": String(generation)])
             // Keep the cancellable reservation across every pre-dial await,
@@ -324,13 +324,10 @@ final class VoBLECallCoordinator {
                identity.generation == event.generation { stopEarlyMedia(identity) }
             return
         }
-#if DEBUG
-        print("[AirSIM VoBLE Call] event state=\(event.state) generation=\(event.generation)")
-#endif
         if let recoveringIdentity, event.generation != recoveringIdentity.generation { return }
         if let endingIdentity, event.callID == endingIdentity.callID,
            event.generation == endingIdentity.generation, event.state != "ended" { return }
-        defaults.set(Int(max(event.generation, UInt64(max(0, defaults.integer(forKey: generationKey))))),
+        defaults.local.set(Int(max(event.generation, UInt64(max(0, defaults.local.integer(forKey: generationKey))))),
                      forKey: generationKey)
         switch reducer.apply(event) {
         case .ignored: return
@@ -488,14 +485,8 @@ final class VoBLECallCoordinator {
     }
 
     private func requireSuccess(_ command: String, identity: VoBLECallIdentity) async throws {
-#if DEBUG
-        print("[AirSIM VoBLE Call] command=\(command) generation=\(identity.generation)")
-#endif
         let response = try await central.send(
             command: command, callID: identity.callID, generation: identity.generation, number: "")
-#if DEBUG
-        print("[AirSIM VoBLE Call] response command=\(command) success=\(response.success) code=\(response.code)")
-#endif
         guard response.success else {
             throw VoBLECentralError.bluetooth(response.detail.isEmpty ? response.code : response.detail)
         }

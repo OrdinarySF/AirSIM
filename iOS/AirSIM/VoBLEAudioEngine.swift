@@ -79,17 +79,11 @@ final class VoBLEAudioEngine: ObservableObject {
 
     func setMediaReady(_ ready: Bool) {
         gate.mediaReady = ready
-#if DEBUG
-        print("[AirSIM VoBLE Audio] mediaReady=\(ready) callKitActive=\(gate.callKitAudioActive) appActive=\(gate.appAudioSessionActive)")
-#endif
         updateRunningState()
     }
 
     func setCallKitAudioActive(_ active: Bool) {
         gate.callKitAudioActive = active
-#if DEBUG
-        print("[AirSIM VoBLE Audio] callKitActive=\(active) mediaReady=\(gate.mediaReady) appActive=\(gate.appAudioSessionActive)")
-#endif
         updateRunningState()
     }
 
@@ -165,13 +159,9 @@ final class VoBLEAudioEngine: ObservableObject {
 #if DEBUG
             capturedFrames = 0
             playedFrames = 0
-            print("[AirSIM VoBLE Audio] started inputRate=\(inputRate) route=\(AVAudioSession.sharedInstance().currentRoute.outputs.map(\.portType.rawValue))")
 #endif
             playbackTask = Task { @MainActor [weak self] in
                 var diagnosticTicks = 0
-#if DEBUG
-                var ticks = 0
-#endif
                 while !Task.isCancelled {
                     // This task only primes/restarts a starved player. Normal
                     // replenishment follows the audio clock via completion,
@@ -196,12 +186,6 @@ final class VoBLEAudioEngine: ObservableObject {
                         await AgentVerboseTraceRecorder.shared.recordEvent(source: "APP", category: "voble",
                             phase: "media_statistics", title: "VoBLE 实际音频状态", fields: fields)
                     }
-#if DEBUG
-                    ticks += 1
-                    if ticks % 100 == 0, let self {
-                        print("[AirSIM VoBLE Audio] stats engineRunning=\(self.engine?.isRunning == true) captured=\(self.capturedFrames) played=\(self.playedFrames) dropped=\(self.transport.droppedFrameCount) \(self.transport.diagnosticSummary)")
-                    }
-#endif
                     try? await Task.sleep(for: .milliseconds(10))
                 }
             }
@@ -214,9 +198,6 @@ final class VoBLEAudioEngine: ObservableObject {
                 phase: "engine_failed", title: "蓝牙语音引擎启动失败",
                 fields: ["error_domain": (error as NSError).domain,
                          "error_code": String((error as NSError).code)], isFailure: true) }
-#if DEBUG
-            print("[AirSIM VoBLE Audio] start_failed \(error.localizedDescription)")
-#endif
         }
     }
 

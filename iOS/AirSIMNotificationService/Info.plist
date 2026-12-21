@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
 	<key>AirSIME2EKeychainGroup</key>
-	<string>$(AppIdentifierPrefix)airsim.e2e-sms</string>
+	<string>$(AppIdentifierPrefix)$(AIRSIM_BASE_BUNDLE).e2e-sms</string>
 	<key>CFBundleDisplayName</key>
 	<string>AirSIM 短信</string>
 	<key>CFBundleExecutable</key>

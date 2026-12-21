@@ -65,7 +65,7 @@ final class LocalSMSProvider {
   static synchronized void agentSent(Context c, AgentCommand command, int sub, long startedAt) {
     if (!DefaultSMSRole.held(c)) return;
     android.content.SharedPreferences prefs =
-        c.getSharedPreferences("local_remote_sms_history", Context.MODE_PRIVATE);
+        HostPreferences.open(c, "local_remote_sms_history");
     if (prefs.contains(command.id)) return;
     Uri saved = null;
     try (Cursor q =

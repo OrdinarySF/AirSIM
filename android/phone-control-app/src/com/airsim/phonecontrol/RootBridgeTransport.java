@@ -51,7 +51,7 @@ final class RootBridgeTransport implements PrivilegedBridgeCoordinator.Transport
         File tokenFile = new File(context.getNoBackupFilesDir(),
                 "root-bridge-" + UUID.randomUUID() + ".token");
         try (FileOutputStream out = new FileOutputStream(tokenFile)) {
-            out.write(token.getBytes(StandardCharsets.UTF_8));
+            if (!HostPreferences.PRIVATE) out.write(token.getBytes(StandardCharsets.UTF_8));
         } catch (IOException error) {
             tokenFile.delete();
             throw error;
@@ -68,6 +68,12 @@ final class RootBridgeTransport implements PrivilegedBridgeCoordinator.Transport
                     .redirectErrorStream(true)
                     .redirectOutput(new File("/dev/null"))
                     .start();
+            if (HostPreferences.PRIVATE) {
+                // Only the empty lease remains on disk.
+                try (var pipe = process.getOutputStream()) {
+                    pipe.write(token.getBytes(StandardCharsets.UTF_8));
+                }
+            }
         } catch (IOException | RuntimeException error) {
             tokenFile.delete();
             throw error;
@@ -142,13 +148,15 @@ final class RootBridgeTransport implements PrivilegedBridgeCoordinator.Transport
         try (Socket socket = new Socket()) {
             socket.connect(new InetSocketAddress(InetAddress.getLoopbackAddress(), port), 1_500);
             socket.setSoTimeout(6_000);
+            Socket channel = HostProfile.PERSONAL ? com.airsim.bridge.ProtectedSocket.local(socket,
+                    token.getBytes(StandardCharsets.US_ASCII), "root", false) : socket;
             BufferedWriter writer = new BufferedWriter(new OutputStreamWriter(
-                    socket.getOutputStream(), StandardCharsets.UTF_8));
+                    channel.getOutputStream(), StandardCharsets.UTF_8));
             writer.write(request.toString());
             writer.newLine();
             writer.flush();
             BufferedReader reader = new BufferedReader(new InputStreamReader(
-                    socket.getInputStream(), StandardCharsets.UTF_8));
+                    channel.getInputStream(), StandardCharsets.UTF_8));
             String line = reader.readLine();
             if (line == null) throw new IOException("root bridge closed the connection");
             JSONObject response = new JSONObject(line);

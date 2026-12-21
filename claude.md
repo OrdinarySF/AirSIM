@@ -141,3 +141,5 @@ Apps `v0.9.7.2`：Android `0.9.7.2 (91)`、iOS `0.9.7 (91)`，见 `docs/releases
 # 工作区补充：应用更新（2026-10-19，未发布）
 
 iOS／Android 首次安装或升级后的离线说明、设置重看与应用新版检查见 `docs/app-updates.md`。与 AVF Linux Agent 的 Latest／Debian 更新独立，每日自动尝试包含失败、手动可重试，不自动下载、安装或发布。发布时维护包内说明，Android 同版本比较需资产名含 `-buildNN`，不能借用 iOS build。
+
+自用分支的加密云端发信限私有 Relay、Duo 219 与 Android Personal 160。升级、回退和验证见 docs/personal-encrypted-sms.md。AVF 和公开版本保持原协议。

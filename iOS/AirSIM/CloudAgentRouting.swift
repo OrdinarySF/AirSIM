@@ -4,18 +4,18 @@ enum CloudAgentTargetStore {
     private static let key = "airsim.cloud.target-agent-id"
 
     static func last(defaults: UserDefaults = .standard) -> String? {
-        guard let value = defaults.string(forKey: key),
+        guard let value = defaults.local.string(forKey: key),
               CloudAgentRouting.validID(value) else { return nil }
         return value
     }
 
     static func remember(_ agentID: String, defaults: UserDefaults = .standard) {
         guard CloudAgentRouting.validID(agentID) else { return }
-        defaults.set(agentID, forKey: key)
+        defaults.local.set(agentID, forKey: key)
     }
 
     static func forget(defaults: UserDefaults = .standard) {
-        defaults.removeObject(forKey: key)
+        defaults.local.removeObject(forKey: key)
     }
 }
 

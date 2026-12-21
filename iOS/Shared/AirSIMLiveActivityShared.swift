@@ -502,7 +502,7 @@ enum AirSIMLiveActivityActionURL {
     static func make(action: AirSIMLiveActivityAction, callID: String) -> URL? {
         guard !callID.isEmpty else { return nil }
         var components = URLComponents()
-        components.scheme = "airsim"
+        components.scheme = "airsim-personal"
         components.host = "call"
         components.path = "/\(action.rawValue)"
         components.queryItems = [URLQueryItem(name: "call_id", value: callID)]
@@ -510,7 +510,7 @@ enum AirSIMLiveActivityActionURL {
     }
 
     static func parse(_ url: URL) -> (action: AirSIMLiveActivityAction, callID: String)? {
-        guard url.scheme?.lowercased() == "airsim",
+        guard ["airsim-personal", "airsim"].contains(url.scheme?.lowercased() ?? ""),
               url.host?.lowercased() == "call",
               let action = AirSIMLiveActivityAction(
                 rawValue: url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()

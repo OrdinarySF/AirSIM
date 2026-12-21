@@ -51,6 +51,31 @@ public final class PairingCrypto {
         return shared;
     }
 
+    static final String ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+    static String helloProof(String code, String id, byte[] server, long expires) throws GeneralSecurityException {
+        String text = "AirSIM/pair/2/server/" + id + "/" + base64URL(server) + "/" + expires;
+        Mac mac = Mac.getInstance("HmacSHA256");
+        mac.init(new SecretKeySpec(code.getBytes(StandardCharsets.US_ASCII), "HmacSHA256"));
+        return base64URL(mac.doFinal(text.getBytes(StandardCharsets.UTF_8)));
+    }
+
+    static byte[] pairingKey(byte[] shared, String code, String id, byte[] server, byte[] client, String purpose)
+            throws GeneralSecurityException {
+        if (code.length() != 26 || shared.length != 32 || server.length != 32 || client.length != 32)
+            throw new GeneralSecurityException("invalid pairing inputs");
+        String info = "AirSIM/pair/2/" + id + "/" + base64URL(server) + "/" + base64URL(client) + "/" + purpose;
+        Mac mac = Mac.getInstance("HmacSHA256");
+        mac.init(new SecretKeySpec(code.getBytes(StandardCharsets.US_ASCII), "HmacSHA256"));
+        byte[] prk = mac.doFinal(shared);
+        try {
+            mac.init(new SecretKeySpec(prk, "HmacSHA256"));
+            mac.update(info.getBytes(StandardCharsets.UTF_8));
+            mac.update((byte)1);
+            return mac.doFinal();
+        } finally { Arrays.fill(prk, (byte)0); }
+    }
+
     public static byte[] deriveKey(byte[] sharedSecret, String sessionID, String code) throws GeneralSecurityException {
         if (sharedSecret.length != 32 || sessionID == null || code == null || !code.matches("[0-9]{6}")) {
             throw new GeneralSecurityException("invalid pairing key inputs");

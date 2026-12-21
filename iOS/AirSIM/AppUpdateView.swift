@@ -12,9 +12,11 @@ enum AppUpdatePresentation: Identifiable {
 }
 
 enum AppReleaseNotes {
+    static let smsPreview = "220 关闭短信预览时会删除设置，和从未设置无法区分。升级后无记录的设备默认显示发件人和正文。如需隐藏，请在“设备 → 高级设置 → 来电与短信”中关闭预览。"
     // Bundled: showing installed-version notes never needs GitHub, Relay or pairing.
     // Keep this summary in sync with the candidate's source and docs when publishing.
     static let items = [
+        smsPreview,
         "收到有效配对回执后，iPhone 会立即保存设备。设备暂时离线时，仍可在已配对设备中找到。",
         "重新配对时更新原设备的连接凭据，减少旧连接干扰云端短信解密的情况。",
         "合并同一条短信的多路提醒。能确认运营商原始号码时，回复使用短信号码，避免误用通知标题。",
@@ -155,6 +157,12 @@ private struct NewFeaturePage: Identifiable {
 
 private enum NewFeatureCatalog {
     static let pages: [NewFeaturePage] = [
+        NewFeaturePage(
+            id: 31, kicker: "短信通知",
+            title: "新短信预览，\n默认开启",
+            body: AppReleaseNotes.smsPreview,
+            symbol: "message.fill", accent: .blue, demo: .smsReading
+        ),
         NewFeaturePage(
             id: 28, kicker: "设备配对",
             title: "配对完成，\n设备就能找到",

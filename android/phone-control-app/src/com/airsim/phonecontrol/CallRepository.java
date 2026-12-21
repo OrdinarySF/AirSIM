@@ -237,13 +237,21 @@ public final class CallRepository {
     }
 
     public static ActionResult execute(Context context, AgentCommand command) {
+        return execute(context, command, () -> true);
+    }
+
+    static ActionResult execute(Context context, AgentCommand command,
+                                java.util.function.BooleanSupplier answerAllowed) {
         if (!command.isSupported()) return ActionResult.failure("unsupported action");
         if ("dial".equals(command.action)) {
             if (command.number.isEmpty()) return ActionResult.failure("number missing");
             String error = TelecomInvocation.run(
                     task -> new Handler(Looper.getMainLooper()).post(task),
-                    () -> context.getSystemService(TelecomManager.class).placeCall(
-                            Uri.parse("tel:" + command.number), DefaultCallAccount.dialExtras(context, command.simAccount)),
+                    () -> {
+                        var extras = DefaultCallAccount.dialExtras(context, command.simAccount);
+                        if (!answerAllowed.getAsBoolean()) throw new IllegalStateException("call authorization expired");
+                        context.getSystemService(TelecomManager.class).placeCall(Uri.parse("tel:" + command.number), extras);
+                    },
                     2_000L);
             return error.isEmpty() ? ActionResult.success() : ActionResult.failure(error);
         }
@@ -253,17 +261,25 @@ public final class CallRepository {
 		AtomicReference<Throwable> invocationError = new AtomicReference<>();
         new Handler(Looper.getMainLooper()).post(() -> {
             try {
+                if (!"answer".equals(command.action) &&
+                        (CALLS.get(command.callId) != call || !answerAllowed.getAsBoolean()))
+                    throw new IllegalStateException("call authorization expired");
                 switch (command.action) {
                     case "answer" -> {
                         // A retry for this exact Telecom call must not re-answer or
                         // disturb the established audio route.
                         int state = call.getState();
-                        if (state == Call.STATE_RINGING) call.answer(VideoProfile.STATE_AUDIO_ONLY);
-                        else if (state != Call.STATE_ACTIVE && state != Call.STATE_HOLDING)
+                        if (state == Call.STATE_RINGING) {
+                            // The main-thread post can outlive the socket or the bridge probe.
+                            if (CALLS.get(command.callId) != call || !answerAllowed.getAsBoolean())
+                                throw new IllegalStateException("answer authorization expired");
+                            call.answer(VideoProfile.STATE_AUDIO_ONLY);
+                        } else if (state != Call.STATE_ACTIVE && state != Call.STATE_HOLDING)
                             throw new IllegalStateException("call is not answerable");
                     }
                     case "reject" -> {
                         if (call.getState() == Call.STATE_RINGING) call.reject(false, null);
+                        else if (HostProfile.PERSONAL) throw new IllegalStateException("no longer ringing");
                         else call.disconnect();
                     }
                     case "end" -> call.disconnect();
@@ -306,7 +322,7 @@ public final class CallRepository {
             // never deliver the terminal callback. Ask Telecom to end the same
             // call once before reporting failure; never reboot/restart audio.
             if ("end".equals(command.action) && !IDS.containsKey(call)) return ActionResult.success();
-            if ("end".equals(command.action)) {
+            if ("end".equals(command.action) && !HostProfile.PERSONAL) {
                 try {
                     TelecomManager telecom = context.getSystemService(TelecomManager.class);
                     if (telecom != null) {

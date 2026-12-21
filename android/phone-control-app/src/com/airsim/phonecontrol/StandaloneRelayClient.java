@@ -12,15 +12,24 @@ import java.nio.charset.StandardCharsets;
 
 /** Small HTTPS-only Relay client used by the embedded Android Agent. */
 final class StandaloneRelayClient {
-    record Response(int status, String body, long retryAfterMillis) {}
+    private final boolean sealed;
+    StandaloneRelayClient() { this(false); }
+    StandaloneRelayClient(boolean sealed) { this.sealed = sealed; }
+
+    record Response(int status, String body, long retryAfterMillis) {
+        JSONObject json() throws Exception {
+            if (status < 200 || status >= 300) throw new RelayHTTPException(status, body, retryAfterMillis);
+            return body.isBlank() ? new JSONObject() : new JSONObject(body);
+        }
+    }
 
     Response post(JSONObject registration, String path, JSONObject payload, int timeoutMillis) throws Exception {
         return post(registration, path, payload, timeoutMillis, RelayEgressGate.shared.generation(), null, 0);
     }
 
-    private Response post(JSONObject registration, String path, JSONObject payload, int timeoutMillis,
-                          RelayEgressGate.Generation generation,
-                          RelayCommandRetryState lifetime, long epoch) throws Exception {
+    Response post(JSONObject registration, String path, JSONObject payload, int timeoutMillis,
+                  RelayEgressGate.Generation generation,
+                  RelayCommandRetryState lifetime, long epoch) throws Exception {
         String base = registration.getString("relay_url");
         URI target = URI.create(base + path);
         if (!"https".equalsIgnoreCase(target.getScheme()) || target.getHost() == null
@@ -43,7 +52,15 @@ final class StandaloneRelayClient {
             connection.setDoOutput(true);
             connection.setRequestProperty("Content-Type", "application/json; charset=utf-8");
             connection.setRequestProperty("User-Agent", "AirSIM-Standalone/0.1");
-            byte[] body = payload.toString().getBytes(StandardCharsets.UTF_8);
+            String data = payload.toString();
+            RelayProof proof = null;
+            if (sealed) {
+                if (!path.startsWith("/v2/") || payload.has("device_secret") || payload.has("device_id"))
+                    throw new java.security.GeneralSecurityException();
+                proof = new RelayProof(registration.getString("device_secret"), "POST", path, data);
+                connection.setRequestProperty("Authorization", "Bearer " + proof.token());
+            }
+            byte[] body = data.getBytes(StandardCharsets.UTF_8);
             if (lifetime != null && !lifetime.isCurrent(epoch)) throw new java.io.IOException("stale_sms_operation");
             lease.checkCurrent();
             try (OutputStream output = connection.getOutputStream()) { output.write(body); }
@@ -52,6 +69,11 @@ final class StandaloneRelayClient {
                     ? connection.getInputStream() : connection.getErrorStream();
             Response response = new Response(status, read(stream), RelayHTTPException.parseRetryAfter(
                     connection.getHeaderField("Retry-After"), System.currentTimeMillis()));
+            if (proof != null) {
+                proof.verify(connection.getHeaderField("X-AirSIM-Proof"), status, response.body());
+                if (status >= 300 && !response.body().equals("{\"error\":\"APNs delivery failed\"}"))
+                    throw new RelayHTTPException(status, "", response.retryAfterMillis());
+            }
             lease.checkCurrent();
             if (lifetime != null && !lifetime.isCurrent(epoch)) throw new java.io.IOException("stale_sms_operation");
             return response;
@@ -74,11 +96,7 @@ final class StandaloneRelayClient {
     JSONObject postJSON(JSONObject registration, String path, JSONObject payload, int timeoutMillis,
                         RelayEgressGate.Generation generation,
                         RelayCommandRetryState lifetime, long epoch) throws Exception {
-        Response response = post(registration, path, payload, timeoutMillis, generation, lifetime, epoch);
-        if (response.status < 200 || response.status >= 300) {
-            throw new RelayHTTPException(response.status, response.body, response.retryAfterMillis);
-        }
-        return response.body.isBlank() ? new JSONObject() : new JSONObject(response.body);
+        return post(registration, path, payload, timeoutMillis, generation, lifetime, epoch).json();
     }
 
     private static String read(InputStream input) throws Exception {
@@ -86,7 +104,10 @@ final class StandaloneRelayClient {
         try (input; ByteArrayOutputStream output = new ByteArrayOutputStream()) {
             byte[] buffer = new byte[4096];
             int count;
-            while ((count = input.read(buffer)) >= 0) output.write(buffer, 0, count);
+            while ((count = input.read(buffer)) >= 0) {
+                if (output.size()+count > 1048576) throw new java.io.IOException("large_response");
+                output.write(buffer, 0, count);
+            }
             return new String(output.toByteArray(), StandardCharsets.UTF_8);
         }
     }

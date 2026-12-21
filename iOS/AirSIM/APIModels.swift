@@ -154,6 +154,7 @@ struct CloudAndroidAgent: Codable, Equatable, Sendable, Identifiable {
     var simSlots: [AndroidSIMSlot]? = nil
     var battery: AndroidBatteryReading? = nil
     var commandRoutingVersion: Int? = nil
+    var sealedRoster: String? = nil
     let agentID: String
     let agentKind: String?
     let deviceName: String?
@@ -178,6 +179,7 @@ struct CloudAndroidAgent: Codable, Equatable, Sendable, Identifiable {
         case agentVersion = "agent_version"
         case cloudOnline = "cloud_online"
         case commandRoutingVersion = "command_routing_version"
+        case sealedRoster = "sms_out_v1"
     }
     /// Legacy modules expose one radio, not a physical SIM-slot roster. Do not
     /// assign that reading to SIM 1/2 or borrow the newest other Agent's radio.
@@ -204,7 +206,7 @@ struct CloudAgentStatus: Decodable, Equatable, Sendable {
     let cellularRecovery: String?
     let signalDBM: Int?
     let activeAgentID: String?
-    let agents: [CloudAndroidAgent]
+    var agents: [CloudAndroidAgent]
 
     enum CodingKeys: String, CodingKey {
         case cloudOnline = "cloud_online"
@@ -434,6 +436,8 @@ struct AndroidAgentPresentation: Equatable, Identifiable, Sendable {
         }
         return result
     }
+
+    var isReachable: Bool { cloudOnline || vowlanOnline || bluetoothOnline }
 
     var agentKindTitle: String {
         switch agentKind {
@@ -1590,11 +1594,11 @@ enum SMSSIMPreference {
     }
     static func select(_ id: String, agentID: String, recipient: String?, defaults: UserDefaults = .standard) {
         guard let recipient, !recipient.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            defaults.set(id, forKey: key(agentID)); return
+            defaults.local.set(id, forKey: key(agentID)); return
         }
-        var lines = defaults.dictionary(forKey: conversationsKey(agentID)) as? [String: String] ?? [:]
+        var lines = defaults.local.dictionary(forKey: conversationsKey(agentID)) as? [String: String] ?? [:]
         lines[recipientKey(recipient)] = id
-        defaults.set(lines, forKey: conversationsKey(agentID))
+        defaults.local.set(lines, forKey: conversationsKey(agentID))
     }
     static func remember(agentID: String, slots: [AndroidSIMSlot], defaults: UserDefaults = .standard) {
         // Cloud-only cold launches still need the previously authenticated
@@ -1606,27 +1610,27 @@ enum SMSSIMPreference {
                 isEmbedded: slot.isEmbedded, isDefaultVoice: slot.isDefaultVoice, isDefaultSMS: slot.isDefaultSMS)
         }
         let encoder = JSONEncoder(); encoder.outputFormatting = .sortedKeys
-        if let data = try? encoder.encode(sanitized), data != defaults.data(forKey: "airsim.sms-sim-slots.\(agentID)") {
-            defaults.set(data, forKey: "airsim.sms-sim-slots.\(agentID)")
+        if let data = try? encoder.encode(sanitized), data != defaults.local.data(forKey: "airsim.sms-sim-slots.\(agentID)") {
+            defaults.local.set(data, forKey: "airsim.sms-sim-slots.\(agentID)")
         }
     }
     static func rememberedSlots(agentID: String, defaults: UserDefaults = .standard) -> [AndroidSIMSlot] {
-        guard let data = defaults.data(forKey: "airsim.sms-sim-slots.\(agentID)"),
+        guard let data = defaults.local.data(forKey: "airsim.sms-sim-slots.\(agentID)"),
               let slots = try? JSONDecoder().decode([AndroidSIMSlot].self, from: data) else { return [] }
         return slots
     }
     static func forget(agentID: String, defaults: UserDefaults = .standard) {
-        defaults.removeObject(forKey: key(agentID))
-        defaults.removeObject(forKey: "airsim.sms-sim-slots.\(agentID)")
-        defaults.removeObject(forKey: conversationsKey(agentID))
+        defaults.local.removeObject(forKey: key(agentID))
+        defaults.local.removeObject(forKey: "airsim.sms-sim-slots.\(agentID)")
+        defaults.local.removeObject(forKey: conversationsKey(agentID))
     }
     static func selectedID(agentID: String, slots: [AndroidSIMSlot], recipient: String? = nil,
                            suggestedID: String? = nil,
                            defaults: UserDefaults = .standard) -> String? {
         let saved: String?
         if let recipient, !recipient.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            saved = (defaults.dictionary(forKey: conversationsKey(agentID)) as? [String: String])?[recipientKey(recipient)]
-        } else { saved = defaults.string(forKey: key(agentID)) }
+            saved = (defaults.local.dictionary(forKey: conversationsKey(agentID)) as? [String: String])?[recipientKey(recipient)]
+        } else { saved = defaults.local.string(forKey: key(agentID)) }
         if let saved, slots.contains(where: { $0.id == saved }) { return saved }
         if let suggestedID, slots.contains(where: { $0.id == suggestedID }) { return suggestedID }
         return slots.first(where: { $0.isDefaultSMS == true })?.id
@@ -1681,12 +1685,27 @@ struct RecentCallSIMPresentation: Equatable {
     }
 }
 
-/// Use the historical line when resolvable; otherwise the caller can use the
-/// dial pad selection via resolveOrCurrentSelection (nil means ordinary dialing).
+/// Snapshot the selected phone and account before asynchronous submission.
+/// A nil account is only for an explicitly chosen legacy Android default.
 struct RecentCallDialTarget: Equatable {
     let agentID: String
-    let simAccount: String
+    let simAccount: String?
     let slotIndex: Int?
+
+    // Freeze the SMS line at selection, including when a new heartbeat reuses an account ID.
+    var smsSubscription: Int? = nil
+    var smsCarrier: String? = nil
+    var smsIdentity: String {
+        let data = Data("\(slotIndex ?? -1)/\(smsSubscription ?? -1)/\(simAccount ?? "")".utf8)
+        return Data(SHA256.hash(data: data)).base64EncodedString()
+    }
+
+    func matchesSMS(_ slots: [AndroidSIMSlot]) -> Bool {
+        guard permits(agentID: agentID, slots: slots), let slot = slots.first(where: { $0.id == simAccount }),
+              let index = slotIndex, (0..<8).contains(index), let sub = smsSubscription, sub >= 0,
+              sub < Int(Int32.max), slot.subID == sub, slot.carrierName == smsCarrier else { return false }
+        return slots.filter { $0.slotIndex == index }.count == 1 && slots.filter { $0.subID == sub }.count == 1
+    }
 
     static func resolve(call: CallRecord, pairedIDs: Set<String>, slots: [AndroidSIMSlot]) throws -> Self {
         guard let agent = call.sourceAgentID, pairedIDs.contains(agent) else {
@@ -1708,9 +1727,10 @@ struct RecentCallDialTarget: Equatable {
     }
 
     func permits(agentID: String, slots: [AndroidSIMSlot]) -> Bool {
-        self.agentID == agentID && slots.filter {
-            $0.id == simAccount && $0.slotIndex == slotIndex
-        }.count == 1
+        guard self.agentID == agentID else { return false }
+        guard let simAccount else { return slots.isEmpty && slotIndex == nil }
+        let matches = slots.filter { $0.id == simAccount }
+        return !simAccount.isEmpty && matches.count == 1 && matches[0].slotIndex == slotIndex
     }
 }
 

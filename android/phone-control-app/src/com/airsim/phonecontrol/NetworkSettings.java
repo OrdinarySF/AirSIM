@@ -64,7 +64,7 @@ final class NetworkSettings {
     }
 
     private static android.content.SharedPreferences prefs(Context context) {
-        return context.getApplicationContext().getSharedPreferences(FILE, Context.MODE_PRIVATE);
+        return HostPreferences.open(context, FILE);
     }
 
     /** True when the requested port is usable; 0 means "any free port". */

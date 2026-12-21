@@ -49,7 +49,7 @@ final class SMSInboxScanner {
     }
 
     private static void scan(Context context) throws Exception {
-        SharedPreferences preferences = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        SharedPreferences preferences = HostPreferences.open(context, PREFS);
         if (preferences.getInt(SCANNER_VERSION, 0) < CURRENT_SCANNER_VERSION) {
             // One-time migration: older builds skipped the whole inbox on first
             // scan, dropping messages received while AirSIM was stopped.

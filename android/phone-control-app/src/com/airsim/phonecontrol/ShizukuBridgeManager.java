@@ -162,6 +162,12 @@ final class ShizukuBridgeManager {
         Shizuku.addBinderDeadListener(binderDead);
         Shizuku.addRequestPermissionResultListener(permissionResult);
         if (RuntimeMode.isStandalone(app)) HandsfreeHello.install(this::handsfreePermit);
+        if (HostProfile.PERSONAL) LocalPCMSocket.install(port -> {
+            RootBridgeTransport root = rootTransport;
+            PrivilegedBridgeClient client = privilegedClient;
+            return root != null ? root.handsfreePermit(-port)
+                    : client != null ? client.handsfreePermit(-port) : "";
+        });
         SMSCommandExecutor.setPrivilegedSender(this::sendSms);
         DefaultCallAccount.setSubscriptionResolver(this::resolveSmsSubscription);
         DefaultCallAccount.setMetadataResolver(this::resolveSIMMetadata);

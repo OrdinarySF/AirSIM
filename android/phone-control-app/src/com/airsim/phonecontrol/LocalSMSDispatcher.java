@@ -47,7 +47,7 @@ final class LocalSMSDispatcher {
   }
 
   private static SharedPreferences prefs(Context c) {
-    return c.getSharedPreferences("local_sms_receipts", Context.MODE_PRIVATE);
+    return HostPreferences.open(c, "local_sms_receipts");
   }
 
   private static PendingIntent callback(Context c, String id, String phase, int part) {

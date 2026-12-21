@@ -65,7 +65,7 @@ final class StandaloneAgentGateway {
      * would hear silence. Same 500 ms TCP probe as the VoWLAN gateway; never sends PCM.
      */
     static boolean probeAudioBridge() {
-        try (java.net.Socket socket = new java.net.Socket()) {
+        try (java.net.Socket socket = LocalPCMSocket.create()) {
             socket.connect(new java.net.InetSocketAddress("127.0.0.1", 7580), 500);
             return true;
         } catch (Exception error) {
@@ -139,9 +139,11 @@ final class StandaloneAgentGateway {
         return latest.length() > 1200 ? latest.substring(0, 1200) : latest;
     }
 
-    String registerPairing(String registrationJSON) throws Exception {
+    synchronized String registerPairing(String registrationJSON) throws Exception {
+        JSONObject previous = store.registration();
         JSONObject registration = store.saveRegistration(registrationJSON);
-        ForwardingConfigStore.saveFromRegistration(context, registration);
+        VoiceKeyStore.registrationChanged(context, previous, registration);
+        HostProfile.registration(context, registration);
         StandaloneAgentService.start(context);
         if (registration.optBoolean("local_mode", false)) {
             BridgeLog.info("standalone_local_pairing_saved");
@@ -155,7 +157,7 @@ final class StandaloneAgentGateway {
 
     void sendCallEvent(String json) throws Exception {
         JSONObject event = new JSONObject(json);
-        NotificationForwarder.handle(context, event);
+        HostProfile.forward(context, event);
         applyCallEvent(event);
         if (store.configured() && store.cloudEnabled()) {
             StandaloneAgentService.enqueueCallEvent(context, event.toString());
@@ -164,14 +166,21 @@ final class StandaloneAgentGateway {
 
     void sendSMSEvent(String json) throws Exception {
         JSONObject event = new JSONObject(json);
-        var ingestion = smsStore.ingest(event, store.configured() && store.cloudEnabled(), System.currentTimeMillis());
+        String destination = HostProfile.PERSONAL ? PrivateCloud.queueTarget(context) : null;
+        boolean enabled = store.configured() && store.cloudEnabled() && (destination == null || !destination.isEmpty());
+        var ingestion = smsStore.ingest(event, enabled, System.currentTimeMillis(), destination);
         JSONObject message = ingestion.message().put("event", "incoming_sms");
-        if (ingestion.firstDelivery()) NotificationForwarder.handle(context, message);
+        if (ingestion.firstDelivery()) HostProfile.forward(context, message);
         if (ingestion.changed()) {
-            com.airsim.phonecontrol.voble.VoBLEGatewayService.publishSMS(context, message);
+            HostProfile.sms(context, message);
             agentEvents.advance();
             if (store.configured() && store.cloudEnabled()) StandaloneAgentService.start(context);
         }
+    }
+
+    static String modeAcknowledgement(JSONObject saved) throws Exception {
+        if (!HostProfile.PERSONAL) return saved.toString();
+        return new JSONObject().put("cloud_enabled", saved.getBoolean("cloud_enabled")).toString();
     }
 
     AgentClient.ForwardResponse forward(String method, String pathAndQuery, String body) throws Exception {
@@ -201,8 +210,10 @@ final class StandaloneAgentGateway {
         JSONObject input = body == null || body.isBlank() ? new JSONObject() : new JSONObject(body);
         return switch (path) {
             case "/api/push/register" -> ok(registerPairing(input.toString()));
-            case "/api/push/mode" -> ok(store.setCloudEnabled(
-                    input.optBoolean("enabled", false)).toString());
+            case "/api/push/mode" -> {
+                JSONObject saved = store.setCloudEnabled(input.optBoolean("enabled", false));
+                yield ok(modeAcknowledgement(saved));
+            }
             case "/api/calls/resolve" -> {
                 // This new endpoint requires the complete push identity. Do not
                 // inherit the legacy cloud-command default generation of 1.
@@ -224,8 +235,16 @@ final class StandaloneAgentGateway {
             case "/api/calls/reject" -> command("reject", localCallTarget("reject", input), "", "");
             case "/api/calls/hangup" -> command("end", localCallTarget("end", input), "", "");
             case "/api/calls/dtmf" -> command("dtmf", localCallTarget("dtmf", input), input.optString("digit", ""), "");
-            case "/api/sms/send" -> command("send_sms", "", input.optString("phone", ""),
-                    input.optString("message", ""), input.optString("sim_account", ""));
+            case "/api/sms/send" -> {
+                if (HostProfile.PERSONAL) {
+                    if (!input.has("request_id")) yield error(400, "request_id_required");
+                    var result = HostProfile.localSMS(context, input);
+                    yield result.success() ? ok(new JSONObject().put("sent", true)
+                            .put("segments", result.segments()).toString()) : error(502, result.error());
+                }
+                yield command("send_sms", "", input.optString("phone", ""),
+                        input.optString("message", ""), input.optString("sim_account", ""));
+            }
             case "/api/calls/history/ack" -> {
                 JSONArray ids = input.optJSONArray("ids") == null ? new JSONArray() : input.getJSONArray("ids");
                 synchronized (callsLock) {
@@ -264,11 +283,31 @@ final class StandaloneAgentGateway {
         agentEvents.advance();
     }
 
-    synchronized JSONObject executeCloudCommand(JSONObject command) throws Exception {
+    JSONObject executeCloudCommand(JSONObject command) throws Exception {
         return executeCloudCommand(command,()->true);
     }
 
-    synchronized JSONObject executeCloudCommand(JSONObject command, java.util.function.BooleanSupplier stillCurrent) throws Exception {
+    JSONObject executeCloudCommand(JSONObject command, java.util.function.BooleanSupplier stillCurrent) throws Exception {
+        // Only the command transports admit sealed SMS. The journal serializes
+        // submission separately so waiting for SENT never owns the call-control lock.
+        if (HostProfile.PERSONAL && "sms_out_v1".equals(command.optString("type"))) {
+            try (var lease = RelayEgressGate.shared.acquire(() -> {})) {
+                return HostProfile.sealedSMS(context, command, () -> lease.isCurrent() && stillCurrent.getAsBoolean());
+            } catch (java.io.IOException denied) {
+                return answerFailure(command.optString("command_id"), "sms_rejected");
+            }
+        }
+        // HTTP polling and the command socket do not carry a media challenge.
+        // A field supplied by Relay must never authorize an incoming answer.
+        if ("call_control".equals(command.optString("type"))) {
+            String action = command.optString("action");
+            if (!"end".equals(action) && !"reject".equals(action) && !"rescue_hangup".equals(action))
+                return answerFailure(command.optString("command_id"), "voice_authentication_required");
+        }
+        return executeMediaCommand(command, stillCurrent);
+    }
+
+    synchronized JSONObject executeMediaCommand(JSONObject command, java.util.function.BooleanSupplier stillCurrent) throws Exception {
         RelayEgressGate.Lease lease;
         try { lease = RelayEgressGate.shared.acquire(() -> {}); }
         catch (java.io.IOException denied) {
@@ -286,6 +325,8 @@ final class StandaloneAgentGateway {
         String commandID = command.optString("command_id", "");
         if (!stillCurrent.getAsBoolean()) return new JSONObject().put("command_id",commandID)
                 .put("status","failed").put("error","command_configuration_changed");
+        if ("sms_out_v1".equals(command.optString("type")))
+            return answerFailure(commandID, "sms_rejected");
         String commandKey = commandID.trim().toLowerCase(Locale.ROOT);
         if ("call_control".equals(command.optString("type")) && "answer".equals(command.optString("action"))) {
             return executeCloudAnswer(command, commandKey, stillCurrent);
@@ -322,6 +363,12 @@ final class StandaloneAgentGateway {
                     ? "end" : command.optString("action", "");
             default -> "";
         };
+        // Plaintext SMS is only allowed on the authenticated local API. Check the resolved
+        // action so a media control cannot smuggle the same command under another type.
+        if (HostProfile.PERSONAL && "send_sms".equals(action))
+            return answerFailure(commandID, "plaintext_sms_disabled");
+        if ("dial".equals(action) && !VoiceKeyStore.reserveDial(context, command))
+            return answerFailure(commandID, "voice_authentication_required");
         String callID = CloudCallTarget.requiresIdentity(type)
                 ? StandaloneCloudMediaManager.get(context).androidCallIDFor(command.optJSONObject("call"))
                 : "dial".equals(action) || "send_sms".equals(action)
@@ -330,6 +377,8 @@ final class StandaloneAgentGateway {
             return rememberCommand(commandKey,new JSONObject().put("command_id",commandID)
                     .put("status","failed").put("error","call_mismatch"));
         }
+        if (HostProfile.PERSONAL && CloudCallTarget.requiresIdentity(type)
+                && !VoiceKeyStore.reserveControl(context, commandKey, command)) return answerFailure(commandID,"duplicate");
         AgentCommand local = new AgentCommand(commandID, action, callID,
                 command.optString("number", ""), command.optString("message", ""),
                 command.optString("sim_account", ""));
@@ -338,7 +387,7 @@ final class StandaloneAgentGateway {
         try {
             if (!stillCurrent.getAsBoolean()) return new JSONObject().put("command_id", commandID)
                     .put("status", "failed").put("error", "command_configuration_changed");
-            AgentCommandDispatcher.Result result = execute(local);
+            AgentCommandDispatcher.Result result = execute(local, stillCurrent);
             JSONObject output = new JSONObject().put("command_id", commandID)
                     .put("status", result.success() ? "completed" : "failed");
             if (result.success()) {
@@ -382,8 +431,7 @@ final class StandaloneAgentGateway {
             answerAttempts.put(key, attempt);
             while (answerAttempts.size() > 128) answerAttempts.remove(answerAttempts.keySet().iterator().next());
         }
-        // HTTP and media retries share an intent. Omitting/changing expires_at on
-        // the media frame cannot extend an expiry already supplied by Relay.
+        // Repeated media intents cannot extend an expiry already supplied.
         String expires = command.optString("expires_at", "");
         if (!expires.isEmpty()) {
             try {
@@ -449,7 +497,18 @@ final class StandaloneAgentGateway {
             return answerFailure(id, "call_not_ready");
         // Reserve before dispatch; an exception is also an unknown outcome.
         attempt.result = answerFailure(id, "answer_result_unknown").toString();
-        AgentCommandDispatcher.Result result = execute(new AgentCommand(id, "answer", target.androidID(), "", "", ""));
+        var cancelled = new java.util.concurrent.atomic.AtomicBoolean();
+        AgentCommandDispatcher.Result result = execute(new AgentCommand(id, "answer", target.androidID(), "", "", ""), () -> {
+            if (stillCurrent.getAsBoolean()) return true;
+            cancelled.set(true);
+            return false;
+        });
+        if (cancelled.get()) {
+            // Revoked on the main thread before any invocation. A newly verified
+            // session may try again. Preserve the reservation for uncertain results.
+            attempt.result = null;
+            return answerFailure(id, "command_configuration_changed");
+        }
         JSONObject output = result.success()
                 ? new JSONObject().put("command_id", id).put("status", "completed")
                     .put("result", new JSONObject().put("answered", true).put("android_confirmed", true))
@@ -505,12 +564,16 @@ final class StandaloneAgentGateway {
     }
 
     private AgentCommandDispatcher.Result execute(AgentCommand command) {
+        return execute(command, () -> true);
+    }
+
+    private AgentCommandDispatcher.Result execute(AgentCommand command, java.util.function.BooleanSupplier answerAllowed) {
         RoleManager roles = context.getSystemService(RoleManager.class);
         boolean dialer = roles != null && roles.isRoleHeld(RoleManager.ROLE_DIALER);
         return AgentCommandDispatcher.execute(command, dialer,
                 value -> {
                     CallRepository.ActionResult result = CallRepository.execute(
-                            context, value);
+                            context, value, answerAllowed);
                     return new AgentCommandDispatcher.Result(result.success, result.error, 0);
                 },
                 value -> SMSCommandExecutor.execute(context, value));

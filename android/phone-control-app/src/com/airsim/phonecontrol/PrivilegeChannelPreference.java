@@ -12,8 +12,7 @@ final class PrivilegeChannelPreference {
     private PrivilegeChannelPreference() {}
 
     static Channel get(Context context) {
-        String value = context.getApplicationContext()
-                .getSharedPreferences(FILE, Context.MODE_PRIVATE)
+        String value = HostPreferences.open(context, FILE)
                 .getString(KEY, Channel.AUTO.name());
         try {
             return Channel.valueOf(value == null ? Channel.AUTO.name() : value);
@@ -23,8 +22,7 @@ final class PrivilegeChannelPreference {
     }
 
     static void set(Context context, Channel channel) {
-        context.getApplicationContext()
-                .getSharedPreferences(FILE, Context.MODE_PRIVATE)
+        HostPreferences.open(context, FILE)
                 .edit().putString(KEY, (channel == null ? Channel.AUTO : channel).name()).apply();
     }
 

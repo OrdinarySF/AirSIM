@@ -22,6 +22,7 @@ CP="$OUT:$JSON_JAR:$BASE:$BUILT:$ANDROID_JAR"
 "$TASK_JAVA_HOME/bin/javac" --release 17 -cp "$CP" -d "$OUT" \
   "$ROOT/test/android/content/SharedPreferences.java" \
   "$ROOT/test/android/util/Base64.java" \
+  "$ROOT/src/com/airsim/phonecontrol/HostPreferences.java" \
   "$ROOT/src/com/airsim/phonecontrol/VoWLANPairingStore.java" \
   "$ROOT/test/com/airsim/phonecontrol/VoWLANPairingStoreTests.java" \
   "$ROOT/src/com/airsim/phonecontrol/StandaloneAgentStore.java" \

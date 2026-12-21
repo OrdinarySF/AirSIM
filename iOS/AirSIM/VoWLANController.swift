@@ -69,7 +69,7 @@ enum RemoteDirectError: LocalizedError {
 enum VoWLANManualRouteStore {
     private static let key = "AirSIM.manualDirectRoutes.v1"
     static func routes(defaults: UserDefaults = .standard) -> [VoWLANManualRoute] {
-        guard let data = defaults.data(forKey: key),
+        guard let data = defaults.local.data(forKey: key),
               let routes = try? JSONDecoder().decode([VoWLANManualRoute].self, from: data) else { return [] }
         return routes.filter { route in
             !route.agentID.isEmpty && route.endpoint.map {
@@ -81,22 +81,24 @@ enum VoWLANManualRouteStore {
         guard !route.agentID.isEmpty, route.endpoint != nil else { throw VoWLANControllerError.invalidAdvertisement }
         var values = routes(defaults: defaults).filter { $0.agentID != route.agentID || $0.isRemote != route.isRemote }
         values.append(route)
-        defaults.set(try JSONEncoder().encode(values), forKey: key)
+        guard defaults.local.set(try JSONEncoder().encode(values), forKey: key) else {
+            throw PersonalFile.Failure.unavailable
+        }
     }
     static func remove(agentID: String, defaults: UserDefaults = .standard) {
         let values = routes(defaults: defaults).filter { $0.agentID != agentID }
-        defaults.set(try? JSONEncoder().encode(values), forKey: key)
+        defaults.local.set(try? JSONEncoder().encode(values), forKey: key)
     }
     static func removeEndpoint(agentID: String, endpoint: VoWLANEndpoint, defaults: UserDefaults = .standard) {
         let target = VoWLANPairingRecord.Endpoint(endpoint)
         let values = routes(defaults: defaults).filter {
             $0.agentID != agentID || $0.endpoint.map { !VoWLANPairingRecord.Endpoint($0).matches(target) } == true
         }
-        defaults.set(try? JSONEncoder().encode(values), forKey: key)
+        defaults.local.set(try? JSONEncoder().encode(values), forKey: key)
     }
     static func removeRemote(agentID: String, defaults: UserDefaults = .standard) {
         let values = routes(defaults: defaults).filter { $0.agentID != agentID || !$0.isRemote }
-        defaults.set(try? JSONEncoder().encode(values), forKey: key)
+        defaults.local.set(try? JSONEncoder().encode(values), forKey: key)
     }
     static func selected(defaults: UserDefaults = .standard) -> VoWLANManualRoute? {
         let bound = AndroidAgentBindingPreference.selected(defaults: defaults)
@@ -532,7 +534,7 @@ enum VoWLANControllerError: LocalizedError {
         case .invalidAdvertisement: return "VoWLAN 广播内容无效"
         case .notDiscovered: return "尚未发现三星 VoWLAN"
         case .notPaired: return "VoWLAN 尚未配对"
-        case .authenticationFailed: return "VoWLAN 鉴权失败"
+        case .authenticationFailed: return "加密直连验证失败，请更新两端后重连。若配对密钥已失效，请在安卓重新开启配对。"
         }
     }
 }
@@ -748,7 +750,7 @@ final class VoWLANController: ObservableObject {
                 throw VoWLANControllerError.notPaired
             }
             _ = try await VoWLANAuthenticatedHealth.fetch(agentID: agentID, endpoint: endpoint,
-                credential: credential, transport: transport ?? { try await WiredHTTPTransport().send($0) })
+                credential: credential, transport: transport)
             try Task.checkCancellation()
             guard generation == remoteConfigurationGeneration,
                   PairedAndroidDeviceStore.permits(agentID),
@@ -1328,7 +1330,7 @@ final class VoWLANController: ObservableObject {
                 Self.apply(signed, to: &request)
                 // NWConnection-based transport: ATS does not apply to the
                 // 100.64/10 tailnet address, and the system route is used.
-                var response = try await WiredHTTPTransport().send(request)
+                var response = try await LANHTTPTransport(credential: credential).send(request)
                 if response.statusCode == 401 {
                     // First probe after a Tailscale/route wake can be signed just
                     // outside Android's 30s window. Re-sign once before declaring
@@ -1340,7 +1342,7 @@ final class VoWLANController: ObservableObject {
                     request.timeoutInterval = 6
                     request.cachePolicy = .reloadIgnoringLocalCacheData
                     Self.apply(signed, to: &request)
-                    response = try await WiredHTTPTransport().send(request)
+                    response = try await LANHTTPTransport(credential: credential).send(request)
                 }
                 return (response.body, response.statusCode, signed.nonce)
             }
@@ -1371,15 +1373,10 @@ final class VoWLANController: ObservableObject {
             guard AndroidAgentBindingPreference.permits(expectedID) else { return }
             let current = VoWLANCredentialStore.load(agentID: expectedID)
             if let current, current != credential { return }
-            if !allowLegacy || current != nil || expectedAgentID != nil {
-                guard identity.agentID == expectedID,
-                      VoWLANHealthProof.verify(identity.identityProof, nonce: nonce,
-                        agentID: expectedID, credential: credential) else { throw VoWLANControllerError.authenticationFailed }
-            } else if let id = identity.agentID, id != expectedID,
-                      expectedID != "vowlan-\(endpoint.host)-\(endpoint.controlPort)" {
-                // Only a pre-agent-ID Bonjour record may acquire its real ID.
-                throw VoWLANControllerError.authenticationFailed
-            }
+            guard (current ?? (allowLegacy ? VoWLANCredentialStore.load() : nil)) == credential,
+                  identity.agentID == expectedID,
+                  VoWLANHealthProof.verify(identity.identityProof, nonce: nonce,
+                    agentID: expectedID, credential: credential) else { throw VoWLANControllerError.authenticationFailed }
             if let route = manualRoute(for: endpoint, agentID: expectedID), identity.agentID != route.agentID {
                 throw VoWLANControllerError.authenticationFailed
             }
@@ -1475,7 +1472,24 @@ final class VoWLANController: ObservableObject {
     }
 
     private nonisolated static func parseAgents(_ result: NWBrowser.Result) -> [VoWLANDiscoveredAgent] {
-        guard case let .bonjour(record) = result.metadata else { return [] }
-        return VoWLANRouteCandidates.advertisedAgents { record[$0] }
+        guard case let .bonjour(record) = result.metadata, record["v"] == "2" else { return [] }
+        let boxes = (0..<16).compactMap { record["r\($0)"] }
+        let ids = Set(PairedAndroidDeviceStore.records().map(\.id) + VoWLANPairingRecordStore.records().map(\.agentID))
+        for id in ids where PairedAndroidDeviceStore.permits(id) {
+            guard let credential = VoWLANCredentialStore.load(agentID: id) else { continue }
+            for box in boxes {
+                guard let slots = try? LANDiscovery.endpoints(box, root: credential.secret) else { continue }
+                func endpoint(_ index: Int) -> VoWLANEndpoint? {
+                    guard let (host, control, pcm) = slots[index] else { return nil }
+                    return try? VoWLANEndpoint(host: host, controlPort: control, pcmPort: pcm)
+                }
+                guard let primary = endpoint(0) else { continue }
+                return [primary, endpoint(1)].compactMap { $0 }.map {
+                    VoWLANDiscoveredAgent(id: id, endpoint: $0, deviceName: "Android 手机",
+                        manufacturer: nil, model: nil, phoneNumber: nil, agentKind: nil, alternateEndpoint: endpoint(2))
+                }
+            }
+        }
+        return []
     }
 }

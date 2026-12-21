@@ -1,0 +1,3 @@
+{$AIRSIM_SITE:relay.example.org}, {$AIRSIM_ALIAS:relay-alt.example.org} {
+	import relay.caddy
+}

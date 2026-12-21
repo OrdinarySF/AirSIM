@@ -23,7 +23,7 @@ final class StandaloneSMSStore {
     private final SharedPreferences preferences;
 
     StandaloneSMSStore(Context context) {
-        preferences = context.getApplicationContext().getSharedPreferences(FILE, Context.MODE_PRIVATE);
+        preferences = HostPreferences.open(context, FILE);
     }
 
     record Ingestion(boolean changed, boolean firstDelivery, JSONObject message) {}
@@ -33,6 +33,10 @@ final class StandaloneSMSStore {
     }
 
     Ingestion ingest(JSONObject event, boolean cloudEnabled, long now) throws Exception {
+        return ingest(event,cloudEnabled,now,null);
+    }
+
+    Ingestion ingest(JSONObject event, boolean cloudEnabled, long now, String cloudTarget) throws Exception {
         synchronized (LOCK) {
             String id = event.getString("delivery_id");
             String source = event.optString("sms_source");
@@ -98,6 +102,7 @@ final class StandaloneSMSStore {
             if (!known || (record == null && nativeCorrection)) {
                 record = publicMessage(event).put("delivery_id", canonical)
                         .put("local_ack", false)
+                        .put("cloud_target",cloudTarget)
                         .put("cloud_sent", known || !cloudEnabled || RelayEgressGate.shared.isBlocked());
                 if (nativeCorrection && sim.isEmpty()) record.put("sim_slot", linked.simSlot());
                 records.put(record);
@@ -162,13 +167,17 @@ final class StandaloneSMSStore {
         }
     }
 
-    JSONArray cloudPending() throws Exception {
+    JSONArray cloudPending() throws Exception { return cloudPending(null); }
+
+    /** Callers supplying a target never receive unbound pre-upgrade rows. */
+    JSONArray cloudPending(String target) throws Exception {
         synchronized (LOCK) {
             JSONArray pending = new JSONArray();
             if (RelayEgressGate.shared.isBlocked()) return pending;
             JSONArray records = records();
             for (int i = 0; i < records.length(); i++) {
                 JSONObject record = records.getJSONObject(i);
+                if (target != null && (target.isEmpty() || !target.equals(record.optString("cloud_target")))) continue;
                 if (!record.optBoolean("cloud_sent") && !record.optBoolean("cloud_rejected")) pending.put(publicMessage(record));
             }
             return pending;

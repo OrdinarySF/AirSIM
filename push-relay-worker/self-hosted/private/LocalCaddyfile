@@ -1,0 +1,14 @@
+{
+	admin off
+	auto_https off
+	default_sni 127.0.0.1
+	servers {
+		protocols h1 h2
+	}
+}
+
+https://127.0.0.1:8443, https://localhost:8443 {
+	log
+	tls /tls/server.pem /tls/server.key
+	import relay.caddy
+}

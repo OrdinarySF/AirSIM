@@ -159,14 +159,14 @@ final class AgentVerboseTraceViewModel: ObservableObject {
             guard generation == clearGeneration else { return }
             merge(snapshot.events)
             lastSequence = max(lastSequence, snapshot.debug.latestSequence)
-            agentState = "Agent \(snapshot.agent.version) · seq \(snapshot.debug.latestSequence)"
+            agentState = "已读取安卓诊断"
             errorMessage = nil
         } catch is CancellationError {
             return
         } catch {
             guard generation == clearGeneration else { return }
             agentState = "Agent 不可达"
-            errorMessage = error.localizedDescription
+            errorMessage = "读取诊断失败"
         }
         await refresh()
     }
@@ -188,7 +188,7 @@ final class AgentVerboseTraceViewModel: ObservableObject {
     func writeExportFile() throws -> URL {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("AirSIM-Verbose-\(Int(Date().timeIntervalSince1970)).txt")
-        try Data(exportText.utf8).write(to: url, options: .atomic)
+        try Data(exportText.utf8).write(to: url, options: [.atomic, .completeFileProtection])
         return url
     }
 
@@ -246,7 +246,11 @@ final class AgentVerboseTraceViewModel: ObservableObject {
 
     private func merge(_ newEvents: [ModuleDebugEvent]) {
         let known = Set(agentEvents.map(\.sequence))
-        agentEvents.append(contentsOf: newEvents.filter { !known.contains($0.sequence) })
+        agentEvents.append(contentsOf: newEvents.filter { !known.contains($0.sequence) }.map {
+            ModuleDebugEvent(sequence: $0.sequence, timestamp: "", category: "agent",
+                             direction: $0.direction == "error" ? "error" : "event",
+                             summary: "安卓事件", payload: nil, fields: nil)
+        })
         if agentEvents.count > 2_000 { agentEvents.removeFirst(agentEvents.count - 2_000) }
     }
 
@@ -371,7 +375,7 @@ struct AgentVerboseTraceView: View {
                             .id(item.id)
                             .contextMenu {
                                 Button("复制本条", systemImage: "doc.on.doc") {
-                                    UIPasteboard.general.string = "\(item.title)\n\(item.detail)"
+                                    PersonalClipboard.copy("\(item.title)\n\(item.detail)")
                                 }
                             }
                         }
@@ -388,7 +392,7 @@ struct AgentVerboseTraceView: View {
                         do {
                             shareItem = AgentVerboseShareItem(url: try model.writeExportFile())
                         } catch {
-                            model.errorMessage = error.localizedDescription
+                            model.errorMessage = "读取诊断失败"
                         }
                     }
                 } label: {
@@ -496,7 +500,7 @@ private struct AgentVerboseTraceDetailView: View {
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("复制", systemImage: "doc.on.doc") {
-                        UIPasteboard.general.string = "\(item.title)\n\(item.detail)"
+                        PersonalClipboard.copy("\(item.title)\n\(item.detail)")
                     }
                 }
             }

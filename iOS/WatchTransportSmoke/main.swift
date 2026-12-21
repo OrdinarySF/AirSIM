@@ -57,16 +57,14 @@ final class Gateway {
             guard let self else { return }
             self.connections.append(connection)
             connection.start(queue: self.queue)
-            self.receivePreface(connection, buffer: Data())
+            self.receivePreface(connection)
         }
         listener.start(queue: queue)
         precondition(bound.wait(timeout: .now() + 3) == .success)
     }
-    private func receivePreface(_ connection: NWConnection, buffer: Data) {
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 4_096) { [weak self] data, _, complete, error in
-            guard let self, error == nil, !complete, let data else { return }
-            let bytes = buffer + data
-            guard bytes.contains(10) else { self.receivePreface(connection, buffer: bytes); return }
+    private func receivePreface(_ connection: NWConnection) {
+        LANPeer.accept(connection, root: fixtureSecret) { [weak self] bytes, records in
+            guard let self else { return }
             let fields = String(decoding: bytes, as: UTF8.self).trimmingCharacters(in: .newlines).split(separator: " ").map(String.init)
             precondition((fields.count == 4 && fields[0] == "AIRSIMVWL1") || (fields.count == 5 && fields[0] == "AIRSIMWATCH2"))
             let digest = SHA256.hash(data: Data()).map { String(format: "%02x", $0) }.joined()
@@ -80,22 +78,24 @@ final class Gateway {
             self.preface.signal()
             if self.mode == .hold || (self.mode == .timeoutFirst && self.count == 1) { return }
             if self.mode == .rejectFirst && self.count == 1 {
-                connection.send(content: Data("INVALID_ACK".utf8), completion: .contentProcessed { _ in }); return
+                connection.send(content: Data(repeating: 0, count: 29), completion: .contentProcessed { _ in }); return
             }
+            let ready = try! records.frame(Data("AIRSIMREADY".utf8))
+            let media = try! records.frame(fixtureFrame)
             let send = {
                 if self.mode == .fragmented {
-                    connection.send(content: Data("AIRSI".utf8), completion: .contentProcessed { _ in })
+                    connection.send(content: ready.prefix(5), completion: .contentProcessed { _ in })
                     self.queue.asyncAfter(deadline: .now() + 0.03) {
-                        connection.send(content: Data("MREADY".utf8) + fixtureFrame.prefix(100), completion: .contentProcessed { _ in })
+                        connection.send(content: ready.dropFirst(5) + media.prefix(100), completion: .contentProcessed { _ in })
                     }
                     self.queue.asyncAfter(deadline: .now() + 0.15) {
-                        connection.send(content: Data(fixtureFrame.dropFirst(100)), completion: .contentProcessed { _ in })
+                        connection.send(content: Data(media.dropFirst(100)), completion: .contentProcessed { _ in })
                     }
                 } else {
-                    connection.send(content: Data("AIRSIMREADY".utf8) + fixtureFrame, completion: .contentProcessed { _ in })
+                    connection.send(content: ready + media, completion: .contentProcessed { _ in })
                 }
-                connection.receive(minimumIncompleteLength: 320, maximumLength: 320) { data, _, _, _ in
-                    if let data, data == fixtureFrame { self.uplink.signal() }
+                connection.receive(minimumIncompleteLength: 338, maximumLength: 338) { data, _, _, _ in
+                    if let data, (try? records.receive(data)) == fixtureFrame { self.uplink.signal() }
                 }
             }
             if self.mode == .delayed { self.queue.asyncAfter(deadline: .now() + 0.35, execute: send) }

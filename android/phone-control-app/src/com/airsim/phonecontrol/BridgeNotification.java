@@ -11,7 +11,7 @@ import android.net.Uri;
 public final class BridgeNotification {
     public static final String CHANNEL = "airsim_bridge_status";
     public static final String GROUP = "airsim_services";
-    private static final String CALL_CHANNEL = "airsim_incoming_calls_v2";
+    static final String CALL_CHANNEL = "airsim_incoming_calls_v2";
     public static final int WATCHDOG_ID = 5071;
     public static final int RECOVERY_ID = 5074;
     private static final int CALL_ID = 5072;
@@ -40,7 +40,7 @@ public final class BridgeNotification {
         createChannel(context);
         return new Notification.Builder(context, CHANNEL)
                 .setSmallIcon(android.R.drawable.stat_sys_phone_call)
-                .setContentTitle("AirSIM 通话桥")
+                .setContentTitle(HostProfile.PERSONAL ? "AirSIM 主机" : "AirSIM 通话桥")
                 .setContentText(detail)
                 .setGroup(GROUP)
                 .setOnlyAlertOnce(true)
@@ -53,9 +53,9 @@ public final class BridgeNotification {
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
         return new Notification.Builder(context, CHANNEL)
                 .setSmallIcon(android.R.drawable.stat_sys_phone_call)
-                .setContentTitle("AirSIM 通话桥")
+                .setContentTitle(HostProfile.PERSONAL ? "AirSIM 主机" : "AirSIM 通话桥")
                 .setContentText(detail)
-                .setSubText("默认卡：" + DefaultCallAccount.selectedLabel(context))
+                .setSubText(HostProfile.PERSONAL ? "AirSIM" : "默认卡：" + DefaultCallAccount.selectedLabel(context))
                 .setContentIntent(open)
                 .setGroup(GROUP)
                 .addAction(android.R.drawable.ic_menu_manage, "切换默认卡",
@@ -92,7 +92,7 @@ public final class BridgeNotification {
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
         return new Notification.Builder(context, CHANNEL)
                 .setSmallIcon(android.R.drawable.stat_sys_phone_call)
-                .setContentTitle("AirSIM VoWLAN")
+                .setContentTitle(HostProfile.PERSONAL ? "局域网" : "AirSIM VoWLAN")
                 .setContentText(detail)
                 .setContentIntent(open)
                 .setGroup(GROUP)
@@ -131,7 +131,7 @@ public final class BridgeNotification {
                 .setSubText(incoming
                         ? "AirSIM · " + (AppConfig.MODE_REMOTE_SILENT.equals(mode) ? "远端静默" : "本机显示") + " · 来电"
                         : "AirSIM · 通话")
-                .setVisibility(Notification.VISIBILITY_PUBLIC)
+                .setVisibility(HostProfile.PERSONAL ? Notification.VISIBILITY_PRIVATE : Notification.VISIBILITY_PUBLIC)
                 .setOngoing(true)
                 .setOnlyAlertOnce(true);
         if (incoming) {

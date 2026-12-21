@@ -66,7 +66,7 @@ enum NetworkRoutePreferences {
     }
 
     static func storedText(defaults: UserDefaults = .standard) -> String {
-        defaults.string(forKey: prefixesKey) ?? ""
+        defaults.local.string(forKey: prefixesKey) ?? ""
     }
 
     static func stored(defaults: UserDefaults = .standard) -> [Prefix] {
@@ -74,7 +74,7 @@ enum NetworkRoutePreferences {
     }
 
     static func save(_ text: String, defaults: UserDefaults = .standard) {
-        defaults.set(text.trimmingCharacters(in: .whitespacesAndNewlines), forKey: prefixesKey)
+        defaults.local.set(text.trimmingCharacters(in: .whitespacesAndNewlines), forKey: prefixesKey)
     }
 
     /// 公网地址始终拒绝；内置私网与用户追加网段一起判定。

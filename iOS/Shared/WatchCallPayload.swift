@@ -320,13 +320,12 @@ struct WatchVoIPCall: Equatable, Sendable {
             guard let rawMediaURL = Self.nonEmpty(userInfo["media_url"] as? String),
                   var components = URLComponents(string: rawMediaURL),
                   components.scheme?.lowercased() == "wss",
-                  components.host?.isEmpty == false else {
+                  components.host?.isEmpty == false, components.user == nil, components.password == nil,
+                  components.query == nil, components.fragment == nil else {
                 throw WatchVoIPPayloadError.invalidMediaURL
             }
-            components.queryItems = [
-                URLQueryItem(name: "role", value: "watch"),
-                URLQueryItem(name: "token", value: secret),
-            ]
+            // Cloud media is disabled on Watch. Keep only the route marker, never a credential.
+            components.queryItems = [URLQueryItem(name: "role", value: "watch")]
             guard let url = components.url else { throw WatchVoIPPayloadError.invalidMediaURL }
             media = .cloud(url)
         } else {

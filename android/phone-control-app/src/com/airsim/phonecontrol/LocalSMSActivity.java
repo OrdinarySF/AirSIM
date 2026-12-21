@@ -48,6 +48,8 @@ public final class LocalSMSActivity extends Activity {
   protected void onCreate(Bundle state) {
     LocalPhoneUI.theme(this);
     super.onCreate(state);
+    state = HostScreen.restore(state, "sms-editor");
+    if (HostPreferences.PRIVATE) getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);
     if (!RuntimeMode.isStandalone(this)) {
       finish();
       return;
@@ -78,7 +80,7 @@ public final class LocalSMSActivity extends Activity {
     LocalPhoneUI.insets(this, root);
     LinearLayout header = LocalPhoneUI.row(this);
     header.setPadding(dp(8), dp(8), dp(16), dp(8));
-    TextView back = LocalPhoneUI.iconButton(this, "back", "返回短信列表", false);
+    TextView back = LocalPhoneUI.iconButton(this, "back", HostProfile.PERSONAL ? "返回" : "返回短信列表", false);
     back.setBackground(LocalPhoneUI.ripple(this, android.graphics.Color.TRANSPARENT, 24));
     back.setOnClickListener(v -> finish());
     header.addView(back, new LinearLayout.LayoutParams(dp(48), dp(48)));
@@ -120,6 +122,7 @@ public final class LocalSMSActivity extends Activity {
             this, "收件人号码", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);
     address.setId(17101);
     address.setSingleLine(true);
+    if (HostPreferences.PRIVATE) address.setSaveEnabled(false);
     address.setText(state == null ? peer : state.getString("address", peer));
     address.setEnabled(peer.isEmpty());
     address.setVisibility(peer.isEmpty() ? View.VISIBLE : View.GONE);
@@ -156,6 +159,7 @@ public final class LocalSMSActivity extends Activity {
     body.setId(17102);
     body.setMinLines(1);
     body.setMaxLines(5);
+    if (HostPreferences.PRIVATE) body.setSaveEnabled(false);
     body.setText(
         state == null
             ? (initial.isEmpty() ? store.draft(peer) : initial)
@@ -169,12 +173,7 @@ public final class LocalSMSActivity extends Activity {
     composer.addView(send, sp);
     controls.addView(composer);
     LinearLayout tools = LocalPhoneUI.row(this);
-    TextView contact = LocalPhoneUI.button(this, "联系人", false);
-    contact.setOnClickListener(
-        v ->
-            startActivityForResult(
-                new Intent(this, LocalContactsActivity.class).putExtra("pick", true), 178));
-    tools.addView(contact, new LinearLayout.LayoutParams(0, -2, 1));
+    HostProfile.addContacts(this, tools);
     TextView attach = LocalPhoneUI.button(this, "添加附件", false);
     attach.setOnClickListener(
         v ->
@@ -588,8 +587,7 @@ public final class LocalSMSActivity extends Activity {
             new String[] {"复制", "转发", "分享", "删除"},
             (d, i) -> {
               if (i == 0)
-                getSystemService(ClipboardManager.class)
-                    .setPrimaryClip(ClipData.newPlainText("短信", m.body()));
+                copyMessage(m.body());
               else if (i == 1)
                 startActivity(
                     new Intent(this, LocalSMSActivity.class).putExtra("sms_body", m.body()));
@@ -697,7 +695,8 @@ public final class LocalSMSActivity extends Activity {
   }
 
   @Override
-  protected void onSaveInstanceState(Bundle out) {
+  protected void onSaveInstanceState(Bundle target) {
+    Bundle out = new Bundle();
     if (attachment != null) out.putString("attachment", attachment.toString());
     out.putString("peer", peer);
     out.putString("address", address.getText().toString());
@@ -706,7 +705,27 @@ public final class LocalSMSActivity extends Activity {
     out.putString("sim_title", simTitle);
     out.putString("pending", pendingID);
     out.putString("pending_body", pendingBody);
-    super.onSaveInstanceState(out);
+    HostScreen.save(out, target, "sms-editor");
+    super.onSaveInstanceState(target);
+  }
+
+  private void copyMessage(String text) {
+    ClipboardManager clipboard = getSystemService(ClipboardManager.class);
+    ClipData item = ClipData.newPlainText("短信", text);
+    if (!HostPreferences.PRIVATE) { clipboard.setPrimaryClip(item); return; }
+    String owner = java.util.UUID.randomUUID().toString();
+    var flags = new android.os.PersistableBundle();
+    flags.putBoolean("android.content.extra.IS_SENSITIVE", true);
+    flags.putString("airsim-copy", owner);
+    item.getDescription().setExtras(flags);
+    clipboard.setPrimaryClip(item);
+    new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
+      try {
+        var current = clipboard.getPrimaryClipDescription();
+        if (current != null && current.getExtras() != null
+            && owner.equals(current.getExtras().getString("airsim-copy"))) clipboard.clearPrimaryClip();
+      } catch (SecurityException ignored) { /* Background clipboard access is OS controlled. */ }
+    }, 60_000);
   }
 
   private int dp(int n) {

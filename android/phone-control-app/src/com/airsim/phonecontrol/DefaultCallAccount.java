@@ -40,7 +40,7 @@ public final class DefaultCallAccount {
     private DefaultCallAccount() {}
 
     private static SharedPreferences preferences(Context context) {
-        return context.getSharedPreferences("default_call_account", Context.MODE_PRIVATE);
+        return HostPreferences.open(context, "default_call_account");
     }
 
     public static Snapshot snapshot(Context context) {

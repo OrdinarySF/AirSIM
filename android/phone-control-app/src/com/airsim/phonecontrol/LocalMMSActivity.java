@@ -87,7 +87,7 @@ public final class LocalMMSActivity extends Activity {
                     getContentResolver()
                         .openInputStream(Uri.parse("content://mms/part/" + part.id())));
             String name = UUID.randomUUID() + ".bin";
-            Files.write(MMSFileProvider.file(this, name).toPath(), data);
+            HostMMS.write(MMSFileProvider.file(this, name), data);
             Uri uri = MMSFileProvider.uri(this, name);
             runOnUiThread(
                 () -> {

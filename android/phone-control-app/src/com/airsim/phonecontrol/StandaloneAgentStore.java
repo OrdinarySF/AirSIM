@@ -22,7 +22,7 @@ final class StandaloneAgentStore {
 
     StandaloneAgentStore(Context context) {
         this.context = context;
-        preferences = context.getSharedPreferences(FILE, Context.MODE_PRIVATE);
+        preferences = HostPreferences.open(context, FILE);
     }
 
     synchronized JSONObject registration() {
@@ -30,11 +30,14 @@ final class StandaloneAgentStore {
         if (encoded == null || encoded.isBlank()) return null;
         try {
             JSONObject value = new JSONObject(encoded);
-            if (normalizeIdentity(value)) {
+            // Personal reads state from multiple store instances. A read must never write
+            // a stale snapshot over a concurrent pairing, revocation or cloud toggle.
+            if (normalizeIdentity(value) && !HostProfile.PERSONAL) {
                 preferences.edit().putString(REGISTRATION, value.toString()).apply();
             }
             return value;
         } catch (Exception error) {
+            if (HostPreferences.PRIVATE) throw new IllegalStateException("Registration unavailable");
             BridgeLog.error("standalone_registration_corrupt", error);
             return null;
         }
@@ -124,10 +127,13 @@ final class StandaloneAgentStore {
     }
 
     void recordError(String error) {
-        preferences.edit().putString(LAST_ERROR, DebugRedactor.sanitize(error)).apply();
+        preferences.edit().putString(LAST_ERROR, HostPreferences.PRIVATE ? "连接异常" : DebugRedactor.sanitize(error)).apply();
     }
 
-    String lastError() { return preferences.getString(LAST_ERROR, ""); }
+    String lastError() {
+        String value = preferences.getString(LAST_ERROR, "");
+        return HostPreferences.PRIVATE && !value.isEmpty() ? "连接异常" : value;
+    }
     long lastSeen() { return preferences.getLong(LAST_SEEN, 0L); }
     long lastHeartbeat() { return preferences.getLong(LAST_HEARTBEAT, 0L); }
 
@@ -140,9 +146,9 @@ final class StandaloneAgentStore {
                 .put("cloud_enabled", !RelayEgressGate.shared.isBlocked() && configured && !localMode
                         && registration.optBoolean("cloud_enabled", true))
                 .put("configured", configured)
-                .put("call_push_ready", configured && (!registration.optString("voip_token", "").isEmpty()
+                .put("call_push_ready", configured && (registration.optBoolean("voip_ready") || !registration.optString("voip_token", "").isEmpty()
                         || !registration.optString("watch_voip_token", "").isEmpty()))
-                .put("message_push_ready", configured && !registration.optString("alert_token", "").isEmpty())
+                .put("message_push_ready", configured && (registration.optBoolean("alert_ready") || !registration.optString("alert_token", "").isEmpty()))
                 .put("last_error", lastError())
                 .put("wan_interface", "android-default");
         if (configured) {
@@ -158,6 +164,7 @@ final class StandaloneAgentStore {
         try {
             return E2EKeyStore.forRegistration(context, new StandaloneAgentStore(context).registration());
         } catch (RuntimeException unreadable) {
+            if (HostPreferences.PRIVATE) throw new IllegalStateException("SMS key unavailable");
             return null;
         }
     }
@@ -198,6 +205,10 @@ final class StandaloneAgentStore {
                     throw new IllegalArgumentException(key + " 无效");
                 }
             }
+        }
+        if (HostProfile.PERSONAL && secret.startsWith("ar1.")) {
+            if (!secret.matches("ar1[.][a-zA-Z0-9_-]{43}") || hasToken) throw new IllegalArgumentException("invalid agent role");
+            hasToken = value.optBoolean("voip_ready") || value.optBoolean("alert_ready");
         }
         if (!hasToken) throw new IllegalArgumentException("至少需要一个 APNs token");
         String watchToken = value.optString("watch_voip_token", "");

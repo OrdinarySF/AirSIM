@@ -113,18 +113,19 @@ enum AndroidAgentBindingPreference {
     static let key = "airsim.bound-android-agent-id"
 
     static func selected(defaults: UserDefaults = .standard) -> String? {
-        guard let value = defaults.string(forKey: key)?.trimmingCharacters(in: .whitespacesAndNewlines),
+        guard let value = defaults.local.string(forKey: key)?.trimmingCharacters(in: .whitespacesAndNewlines),
               !value.isEmpty else { return nil }
         return value
     }
 
     static func set(_ agentID: String?, defaults: UserDefaults = .standard) {
         let value = agentID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if value.isEmpty { defaults.removeObject(forKey: key) }
-        else { defaults.set(value, forKey: key) }
+        if value.isEmpty { defaults.local.removeObject(forKey: key) }
+        else { defaults.local.set(value, forKey: key) }
     }
 
     static func permits(_ candidate: String?, defaults: UserDefaults = .standard) -> Bool {
+        guard defaults.local.available else { return false }
         guard let selected = selected(defaults: defaults) else { return true }
         return candidate == selected
     }
@@ -146,20 +147,20 @@ enum PairedAndroidDeviceStore {
     static func withSMSIdentitySnapshot<T>(localAgentIDs: [String] = [], defaults: UserDefaults = .standard,
                                           _ body: (SMSIdentitySnapshot) -> T) -> T {
         identityLock.lock(); defer { identityLock.unlock() }
-        let data = defaults.data(forKey: recordsKey)
-        let recordsValid = data.map { (try? JSONDecoder().decode([PairedAndroidDeviceRecord].self, from: $0)) != nil } ?? (defaults.object(forKey: recordsKey) == nil)
-        let forgottenValid = defaults.object(forKey: forgottenKey) == nil || defaults.stringArray(forKey: forgottenKey) != nil
-        let valid = recordsValid && forgottenValid
+        let data = defaults.local.data(forKey: recordsKey)
+        let recordsValid = data.map { (try? JSONDecoder().decode([PairedAndroidDeviceRecord].self, from: $0)) != nil } ?? (defaults.local.object(forKey: recordsKey) == nil)
+        let forgottenValid = defaults.local.object(forKey: forgottenKey) == nil || defaults.local.stringArray(forKey: forgottenKey) != nil
+        let valid = defaults.local.available && recordsValid && forgottenValid
         return body(SMSIdentitySnapshot(knownAgentIDs: Set(records(defaults: defaults).map(\.id) + localAgentIDs),
             hasForgottenDevices: hasForgottenDevices(defaults: defaults),
-            revision: defaults.string(forKey: identityRevisionKey) ?? "", valid: valid))
+            revision: defaults.local.string(forKey: identityRevisionKey) ?? "", valid: valid))
     }
     static func smsIdentitySnapshot(localAgentIDs: [String] = [], defaults: UserDefaults = .standard) -> SMSIdentitySnapshot {
         withSMSIdentitySnapshot(localAgentIDs: localAgentIDs, defaults: defaults) { $0 }
     }
 
     static func records(defaults: UserDefaults = .standard) -> [PairedAndroidDeviceRecord] {
-        guard let data = defaults.data(forKey: recordsKey),
+        guard let data = defaults.local.data(forKey: recordsKey),
               let values = try? JSONDecoder().decode([PairedAndroidDeviceRecord].self, from: data) else { return [] }
         return values.filter { permits($0.id, defaults: defaults) }
     }
@@ -167,46 +168,47 @@ enum PairedAndroidDeviceStore {
         identityLock.lock(); defer { identityLock.unlock() }
         guard !record.id.isEmpty, permits(record.id, defaults: defaults) else { return }
         if !records(defaults: defaults).contains(where: { $0.id == record.id }) {
-            defaults.set(UUID().uuidString, forKey: identityRevisionKey)
+            defaults.local.set(UUID().uuidString, forKey: identityRevisionKey)
         }
         var values = records(defaults: defaults).filter { $0.id != record.id }
         values.append(record)
-        defaults.set(try? JSONEncoder().encode(values), forKey: recordsKey)
+        defaults.local.set(try? JSONEncoder().encode(values), forKey: recordsKey)
     }
     static func forget(_ id: String, defaults: UserDefaults = .standard) {
         identityLock.lock(); defer { identityLock.unlock() }
-        defaults.set(UUID().uuidString, forKey: identityRevisionKey)
-        var forgotten = Set(defaults.stringArray(forKey: forgottenKey) ?? [])
+        defaults.local.set(UUID().uuidString, forKey: identityRevisionKey)
+        var forgotten = Set(defaults.local.stringArray(forKey: forgottenKey) ?? [])
         forgotten.insert(id)
-        defaults.set(Array(forgotten), forKey: forgottenKey)
-        defaults.set(try? JSONEncoder().encode(records(defaults: defaults)), forKey: recordsKey)
+        defaults.local.set(Array(forgotten), forKey: forgottenKey)
+        defaults.local.set(try? JSONEncoder().encode(records(defaults: defaults)), forKey: recordsKey)
         if AndroidAgentBindingPreference.selected(defaults: defaults) == id {
             AndroidAgentBindingPreference.set(nil, defaults: defaults)
         }
     }
     static func permits(_ id: String, defaults: UserDefaults = .standard) -> Bool {
-        !(defaults.stringArray(forKey: forgottenKey) ?? []).contains(id)
+        defaults.local.available && !(defaults.local.stringArray(forKey: forgottenKey) ?? []).contains(id)
     }
     static func hasForgottenDevices(defaults: UserDefaults = .standard) -> Bool {
-        !(defaults.stringArray(forKey: forgottenKey) ?? []).isEmpty
+        !defaults.local.available || !(defaults.local.stringArray(forKey: forgottenKey) ?? []).isEmpty
     }
     static func allowPairing(_ id: String, defaults: UserDefaults = .standard) {
         identityLock.lock(); defer { identityLock.unlock() }
-        defaults.set(UUID().uuidString, forKey: identityRevisionKey)
-        defaults.set((defaults.stringArray(forKey: forgottenKey) ?? []).filter { $0 != id }, forKey: forgottenKey)
+        defaults.local.set(UUID().uuidString, forKey: identityRevisionKey)
+        defaults.local.set((defaults.local.stringArray(forKey: forgottenKey) ?? []).filter { $0 != id }, forKey: forgottenKey)
     }
     static func rememberPeripheral(_ peripheralID: String, for id: String, defaults: UserDefaults = .standard) {
-        var values = defaults.dictionary(forKey: peripheralsKey) as? [String: String] ?? [:]
+        var values = defaults.local.dictionary(forKey: peripheralsKey) as? [String: String] ?? [:]
         values[id] = peripheralID
-        defaults.set(values, forKey: peripheralsKey)
+        defaults.local.set(values, forKey: peripheralsKey)
     }
     static func permitsPeripheral(_ peripheralID: String, defaults: UserDefaults = .standard) -> Bool {
-        let values = defaults.dictionary(forKey: peripheralsKey) as? [String: String] ?? [:]
+        guard defaults.local.available else { return false }
+        let values = defaults.local.dictionary(forKey: peripheralsKey) as? [String: String] ?? [:]
         return !values.contains { $0.value == peripheralID && !permits($0.key, defaults: defaults) }
     }
     static func peripheralID(for id: String, defaults: UserDefaults = .standard) -> UUID? {
         guard permits(id, defaults: defaults),
-              let value = (defaults.dictionary(forKey: peripheralsKey) as? [String: String])?[id] else { return nil }
+              let value = (defaults.local.dictionary(forKey: peripheralsKey) as? [String: String])?[id] else { return nil }
         return UUID(uuidString: value)
     }
 }

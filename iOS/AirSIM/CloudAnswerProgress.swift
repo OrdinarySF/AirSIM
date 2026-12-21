@@ -34,6 +34,7 @@ enum CloudAnswerStage: Int, Comparable, CaseIterable, Sendable {
 }
 
 enum CloudAnswerFailure: Equatable, Sendable {
+    case voiceAuthentication
     case cloudUnreachable
     case cloudUnavailable
     case androidOffline
@@ -46,6 +47,7 @@ enum CloudAnswerFailure: Equatable, Sendable {
 
     var title: String {
         switch self {
+        case .voiceAuthentication: return "云端语音未通过验证"
         case .cloudUnreachable: return "无法连接云端"
         case .cloudUnavailable: return "云端暂时不可用"
         case .androidOffline: return "设备端未上线"
@@ -58,6 +60,7 @@ enum CloudAnswerFailure: Equatable, Sendable {
 
     var advice: String? {
         switch self {
+        case .voiceAuthentication: return "请解锁、更新两端和 Relay，重新云端配对并核对语音指纹"
         case .cloudUnreachable: return "检查 iPhone 的网络"
         case .cloudUnavailable: return "稍后回拨对方"
         case .androidOffline, .androidUnresponsive: return "检查设备端的网络，确认 AirSIM 在运行"
@@ -73,7 +76,7 @@ enum CloudAnswerFailure: Equatable, Sendable {
     /// never be hung up.
     var endsAndroidCall: Bool {
         switch self {
-        case .cloudUnreachable, .cloudUnavailable, .androidOffline, .androidUnresponsive,
+        case .voiceAuthentication, .cloudUnreachable, .cloudUnavailable, .androidOffline, .androidUnresponsive,
              .androidAnswerFailed: return true
         case let .androidNoAudio(callAnswered): return callAnswered
         case .answeredElsewhere: return false

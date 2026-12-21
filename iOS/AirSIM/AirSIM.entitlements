@@ -13,7 +13,7 @@
 	<key>keychain-access-groups</key>
 	<array>
 		<string>$(AppIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER)</string>
-		<string>$(AppIdentifierPrefix)airsim.e2e-sms</string>
+		<string>$(AppIdentifierPrefix)$(AIRSIM_BASE_BUNDLE).e2e-sms</string>
 	</array>
 </dict>
 </plist>

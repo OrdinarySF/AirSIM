@@ -1,0 +1,47 @@
+name: airsim-private
+services:
+  airsim-private-relay:
+    image: ${AIRSIM_IMAGE:?Set AIRSIM_IMAGE to a local, versioned Linux image}
+    pull_policy: never
+    platform: ${AIRSIM_PLATFORM:-linux/amd64}
+    init: true
+    restart: unless-stopped
+    user: "1000:1000"
+    read_only: true
+    tmpfs:
+      - /tmp:uid=1000,gid=1000,mode=0700,size=64m,nosuid,nodev,noexec
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    ulimits:
+      core: 0
+    mem_limit: 384m
+    memswap_limit: 384m
+    cpus: 1.0
+    pids_limit: 128
+    logging:
+      driver: local
+      options: { max-size: "2m", max-file: "3" }
+    volumes:
+      - state:/data
+      - type: bind
+        source: ${AIRSIM_RELAY_KEYS:?Set AIRSIM_RELAY_KEYS to a private runtime directory}
+        target: /run/airsim
+        read_only: true
+        bind: { create_host_path: false }
+      - type: bind
+        source: ${AIRSIM_SETTINGS:?Set AIRSIM_SETTINGS to a dedicated private directory outside Git}
+        target: /settings
+        read_only: true
+        bind: { create_host_path: false }
+    networks: [edge]
+    healthcheck:
+      test: ["CMD", "node", "private/health.mjs"]
+      timeout: 5s
+      interval: 30s
+      start_period: 10s
+      retries: 3
+networks:
+  edge:
+    driver: bridge
+volumes:
+  state: {}

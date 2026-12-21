@@ -77,7 +77,7 @@ public final class AppConfig {
     }
 
     public static boolean debugEnabled(Context context) {
-        return preferences(context).getBoolean("debug_enabled", true);
+        return !HostPreferences.PRIVATE && preferences(context).getBoolean("debug_enabled", true);
     }
 
     public static void setDebugEnabled(Context context, boolean enabled) {
@@ -115,7 +115,7 @@ public final class AppConfig {
     }
 
     private static SharedPreferences preferences(Context context) {
-        return context.getSharedPreferences(FILE, Context.MODE_PRIVATE);
+        return HostPreferences.open(context, FILE);
     }
 
 	static String discoverAVFEndpoint() {

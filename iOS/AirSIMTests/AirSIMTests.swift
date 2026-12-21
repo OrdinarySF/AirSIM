@@ -564,7 +564,11 @@ final class LiveActivityReconciliationTests: XCTestCase {
             token: "fixture", alertToken: "", watchVoIPToken: "", watchBundleID: "",
             liveActivityPushToStartToken: "fixture", bundleID: "com.example.airsim", environment: "sandbox", relayURL: "")
         let encoded = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(cloud)) as? [String: Any])
-        XCTAssertEqual(encoded["live_activity_presentation"] as? String, "agent_status")
+        XCTAssertNil(encoded["live_activity_presentation"])
+        XCTAssertEqual(encoded["voip_ready"] as? Bool,true)
+        XCTAssertNil(encoded["voip_token"])
+        XCTAssertNil(encoded["live_activity_push_to_start_token"])
+        XCTAssertEqual(encoded["device_secret"] as? String,RelayProof.agentCredential("fixture"))
         let local = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(
             AgentPushRegistration.local(vowlanSecret: "fixture"))) as? [String: Any])
         XCTAssertNil(local["live_activity_presentation"])
@@ -1006,7 +1010,7 @@ final class RemoteDirectTests: XCTestCase {
             usesTLS: true, controlPort: "8443", pcmPort: "17593")
         let registration = AgentPushRegistration.local(vowlanSecret: Data(0..<32).base64EncodedString())
         let peer = ManualPairingPeerProbe(endpoint: address.endpoint)
-        let result = try await SamsungPairingClient.pairManually(address: address, code: "123456",
+        let result = try await SamsungPairingClient.pairManually(address: address, code: "0123456789ABCDEFGHJKMNPQRS",
             registration: registration, transport: { endpoint, body, method, path, timeout in
                 XCTAssertEqual(endpoint, address.endpoint)
                 return try await peer.exchange(endpoint: endpoint, body: body, method: method, path: path, timeout: timeout)
@@ -1015,13 +1019,57 @@ final class RemoteDirectTests: XCTestCase {
             controlPort: 8443, pcmPort: 17593, tls: true))
         XCTAssertTrue(try XCTUnwrap(result.route?.endpoint).usesTLS)
         let corrupt = ManualPairingPeerProbe(corruptRoute: true, endpoint: address.endpoint)
-        do {
-            _ = try await SamsungPairingClient.pairManually(address: address, code: "123456",
+        let withoutRoute = try await SamsungPairingClient.pairManually(address: address, code: "0123456789ABCDEFGHJKMNPQRS",
                 registration: registration, transport: { endpoint, body, method, path, timeout in
                     try await corrupt.exchange(endpoint: endpoint, body: body, method: method, path: path, timeout: timeout)
                 })
-            XCTFail("External port mapping must not bypass Android route proof")
-        } catch { XCTAssertEqual(error as? SamsungPairingClientError, .directGatewayUnavailable) }
+        XCTAssertNil(withoutRoute.route, "External port mapping must not bypass Android route proof")
+    }
+
+    func testVoiceBindingRequiresFreshConfirmationAfterCloudPairing() async throws {
+        let id = "voice-" + UUID().uuidString
+        let registration = AgentPushRegistration(cloudModeEnabled: true, deviceID: "synthetic-phone",
+            deviceSecret: "synthetic", token: "", alertToken: "", watchVoIPToken: "", watchBundleID: "",
+            liveActivityPushToStartToken: "", bundleID: "test.voice", environment: "sandbox",
+            relayURL: "https://relay.invalid", vowlanSecret: Data(0..<32).base64EncodedString())
+        func pair(voice: Bool) async throws -> VoiceBinding? {
+            let peer = ManualPairingPeerProbe(acknowledge: id, cloudVoice: voice)
+            let result = try await SamsungPairingClient.pairDevice(service: await peer.service(), code: "0123456789ABCDEFGHJKMNPQRS",
+                registration: registration, transport: {
+                    try await peer.exchange(endpoint: $0, body: $1, method: $2, path: $3, timeout: $4)
+                })
+            XCTAssertNil(result.e2eKey)
+            return result.voiceBinding
+        }
+        let legacy = try await pair(voice: false)
+        XCTAssertNil(legacy)
+        let first = try await pair(voice: true)
+        let second = try await pair(voice: true)
+        var previous = try XCTUnwrap(first)
+        let pending = try XCTUnwrap(second)
+        XCTAssertNotEqual(previous.fingerprint, pending.fingerprint)
+        XCTAssertFalse(pending.verified)
+        XCTAssertThrowsError(try pending.dialMAC(command: UUID(), number: "000", account: nil, time: 1))
+        #if targetEnvironment(simulator)
+        // Builds with CODE_SIGNING_ALLOWED=NO have no simulator Keychain entitlement.
+        let probe = [kSecClass: kSecClassGenericPassword, kSecAttrService: "AirSIM.Voice.v1" as CFString,
+                     kSecAttrAccount: id as CFString] as CFDictionary
+        try XCTSkipIf(SecItemCopyMatching(probe, nil) == errSecMissingEntitlement,
+                      "Use simulator ad hoc signing to exercise the Keychain")
+        defer { try? VoiceKeyStore.remove(id) }
+        previous.verified = true
+        try VoiceKeyStore.replace(id, with: previous)
+        func load() throws -> VoiceBinding {
+            try VoiceKeyStore.read(id, deviceID: registration.deviceID, relay: registration.relayURL)
+        }
+        XCTAssertTrue(try load().verified)
+        XCTAssertThrowsError(try VoiceKeyStore.read(id, deviceID: "other", relay: registration.relayURL))
+        XCTAssertThrowsError(try VoiceKeyStore.read(id, deviceID: registration.deviceID, relay: "https://other.invalid"))
+        try VoiceKeyStore.replace(id, with: pending)
+        XCTAssertFalse(try load().verified)
+        try VoiceKeyStore.remove(id)
+        XCTAssertThrowsError(try load())
+        #endif
     }
 
     func testConfirmedAutomaticPairingSurvivesOfflineAndReplacesOnlyItsOwnCredential() async throws {
@@ -1033,7 +1081,7 @@ final class RemoteDirectTests: XCTestCase {
         }
         let peer = ManualPairingPeerProbe(acknowledge: id)
         let registration = AgentPushRegistration.local(vowlanSecret: Data(0..<32).base64EncodedString())
-        let result = try await SamsungPairingClient.pairDevice(service: await peer.service(), code: "123456",
+        let result = try await SamsungPairingClient.pairDevice(service: await peer.service(), code: "0123456789ABCDEFGHJKMNPQRS",
             registration: registration, transport: {
                 try await peer.exchange(endpoint: $0, body: $1, method: $2, path: $3, timeout: $4)
             })
@@ -1067,14 +1115,14 @@ final class RemoteDirectTests: XCTestCase {
         let registration = AgentPushRegistration.local(vowlanSecret: Data(0..<32).base64EncodedString())
         let peer = ManualPairingPeerProbe(acknowledge: "fixture-agent")
         let address = try SamsungManualPairingAddress(host: "100.64.1.2", port: "38000")
-        let result = try await SamsungPairingClient.pairManually(address: address, code: "123456",
+        let result = try await SamsungPairingClient.pairManually(address: address, code: "0123456789ABCDEFGHJKMNPQRS",
             registration: registration, transport: {
                 try await peer.exchange(endpoint: $0, body: $1, method: $2, path: $3, timeout: $4)
             })
         XCTAssertTrue(result.registrationConfirmed)
         XCTAssertNil(result.route)
         let badRoute = ManualPairingPeerProbe(corruptRoute: true, acknowledge: "fixture-agent")
-        let verified = try await SamsungPairingClient.pairManually(address: address, code: "123456",
+        let verified = try await SamsungPairingClient.pairManually(address: address, code: "0123456789ABCDEFGHJKMNPQRS",
             registration: registration, transport: {
                 try await badRoute.exchange(endpoint: $0, body: $1, method: $2, path: $3, timeout: $4)
             })
@@ -1083,7 +1131,7 @@ final class RemoteDirectTests: XCTestCase {
         let manualID = try await peer.clientID()
         XCTAssertNotNil(UUID(uuidString: manualID))
         let other = ManualPairingPeerProbe(acknowledge: "fixture-agent")
-        _ = try await SamsungPairingClient.pairDevice(service: await other.service(), code: "123456",
+        _ = try await SamsungPairingClient.pairDevice(service: await other.service(), code: "0123456789ABCDEFGHJKMNPQRS",
             registration: registration, transport: {
                 try await other.exchange(endpoint: $0, body: $1, method: $2, path: $3, timeout: $4)
             })
@@ -1096,7 +1144,7 @@ final class RemoteDirectTests: XCTestCase {
         let registration = AgentPushRegistration.local(vowlanSecret: credential.encodedSecret)
         do {
             _ = try await SamsungPairingClient.pairDevice(service: await ManualPairingPeerProbe().service(),
-                code: "123456", registration: registration, transport: { _, _, _, _, _ in
+                code: "0123456789ABCDEFGHJKMNPQRS", registration: registration, transport: { _, _, _, _, _ in
                     try JSONSerialization.data(withJSONObject: ["configured": true, "agent_id": id, "registration_proof": "bad"])
                 })
             XCTFail("An invalid acknowledgement must not be treated as a legacy claim")
@@ -1260,7 +1308,9 @@ final class RemoteDirectTests: XCTestCase {
         XCTAssertTrue(audio.usesTLS)
         XCTAssertTrue(audio.usesSystemRouting)
         XCTAssertFalse(audio.requiresWiFi)
-        XCTAssertTrue(String(data: try audio.handshake(), encoding: .utf8)!.hasPrefix("AIRSIMVWL1 "))
+        XCTAssertThrowsError(try audio.handshake())
+        let binding = CallPCMBinding(agentID: "a", backendID: "b", androidID: "c")
+        XCTAssertTrue(String(decoding: try audio.handshake(binding: binding), as: UTF8.self).hasPrefix("AIRSIMVWL2 "))
         var payload: [String: Any] = ["pcm_host": "a.example", "pcm_port": 443,
                                      "pcm_secret": credential.encodedSecret, "pcm_tls": true]
         XCTAssertEqual(WatchLocalPCMEndpoint(dictionary: payload)?.usesTLS, true)
@@ -1450,6 +1500,11 @@ final class CloudStandbyLifecycleRegressionTests: XCTestCase {
     }
 
     func testForegroundIdleKeepsCloudDeviceCardWithoutRepeatingRelayQuery() async throws {
+        // Only the peers supplied below should appear on this test device.
+        let key = "airsim.paired-android-devices.v1"
+        let previousRoster = UserDefaults.standard.data(forKey: key)
+        UserDefaults.standard.removeObject(forKey: key)
+        defer { UserDefaults.standard.set(previousRoster, forKey: key) }
         let previous = ConnectionModePreference.selected(), binding = AndroidAgentBindingPreference.selected()
         ConnectionModePreference.set(.cloud); AndroidAgentBindingPreference.set(nil)
         defer { ConnectionModePreference.set(previous); AndroidAgentBindingPreference.set(binding) }
@@ -1738,9 +1793,9 @@ final class AudioGraphAndVerboseRegressionTests: XCTestCase {
         catch { XCTAssertEqual(error as? VoBLECentralError, .bluetooth("stale_generation")) }
         XCTAssertEqual(visibleError, "stale_generation", "Rollback must not silently swallow the rejection")
         let exported = await recorder.exportText(agentEvents: [])
-        XCTAssertTrue(exported.contains("stale_generation"))
-        XCTAssertTrue(exported.contains("dial_command"))
-        XCTAssertTrue(exported.contains("startOutgoing"))
+        XCTAssertFalse(exported.contains("stale_generation"))
+        XCTAssertTrue(exported.contains("DIAL_COMMAND"))
+        XCTAssertFalse(exported.contains("startOutgoing"))
         XCTAssertNil(calls.currentIdentity)
     }
     func testBLECaptureDoesNotForceTapFormatOrDownclockHardwareOutput() throws {
@@ -1784,10 +1839,10 @@ final class AudioGraphAndVerboseRegressionTests: XCTestCase {
         await recorder.recordFailure(category: "voble", phase: "install_tap", error: error,
             file: "AirSIM/VoBLEAudioEngine.swift", function: "startEngine()", line: 123)
         let text = await recorder.exportText(agentEvents: [])
-        XCTAssertTrue(text.contains("fixture.audio"))
-        XCTAssertTrue(text.contains("-10868"))
-        XCTAssertTrue(text.contains("startEngine()"))
-        XCTAssertTrue(text.contains("123"))
+        XCTAssertFalse(text.contains("fixture.audio"))
+        XCTAssertFalse(text.contains("-10868"))
+        XCTAssertFalse(text.contains("startEngine()"))
+        XCTAssertTrue(text.contains("INSTALL_TAP"))
         XCTAssertFalse(text.contains("token=secret"))
     }
     func testVoiceProcessingIsEnabledBeforeConnectingPlaybackGraph() {
@@ -1883,7 +1938,8 @@ final class SamsungPairingDiscoveryTests: XCTestCase {
             .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
         let listener = try NWListener(using: .tcp)
         listener.service = NWListener.Service(name: "AirSIM-Test-\(session.prefix(8))", type: "_airsim-pair._tcp",
-            txtRecord: NWTXTRecord(["v": "1", "session": session, "key": encodedKey, "pcid": "1",
+            txtRecord: NWTXTRecord(["v": "2", "session": session, "key": encodedKey,
+                "proof": Data(repeating: 0x11, count: 32).base64EncodedString(),
                 "expires": String(Int(Date().addingTimeInterval(120).timeIntervalSince1970 * 1000))]))
         listener.newConnectionHandler = { $0.cancel() }
         let browser = SamsungPairingBrowser()
@@ -2486,6 +2542,7 @@ final class WatchAgentRoutingTests: XCTestCase {
             "media_url":"wss://relay.example/v1/calls/c87f982a-1750-4f03-9a96-6553e454f522/connect"]
         let call = try WatchVoIPCall(userInfo:payload)
         XCTAssertEqual(call.agentID,"android-A"); XCTAssertEqual(call.generation,7)
+        XCTAssertEqual(call.authenticatedMediaURL?.query, "role=watch")
         let control = call.controlMessage(action:"end")
         XCTAssertEqual(control["call_id"] as? String,"synthetic-call-A")
         XCTAssertEqual(control["agent_id"] as? String,"android-A")
@@ -2811,14 +2868,23 @@ private actor ManualPairingPeerProbe {
     let secret = Data(0..<32)
     let corruptRoute: Bool
     let expectedEndpoint: NWEndpoint
-    /// Standalone advertises `capabilities.e2e_sms: 1` in /pair/v1/info.
+    let code = "0123456789ABCDEFGHJKMNPQRS"
+    let expires = Int64(Date().addingTimeInterval(120).timeIntervalSince1970 * 1000)
+    var proof: Data {
+        let pub = PersonalPairing.encode(key.publicKey.rawRepresentation)
+        let text = "AirSIM/pair/2/server/fixture-session/\(pub)/\(expires)"
+        return Data(HMAC<SHA256>.authenticationCode(for: Data(text.utf8), using: SymmetricKey(data: Data(code.utf8))))
+    }
     let advertiseE2E: Bool
     let badCapability: Bool
     let acknowledge: String?
+    let cloudVoice: Bool?
     /// The decrypted registration JSON of the last claim.
     private(set) var lastRegistration: Data?
     init(corruptRoute: Bool = false, endpoint: NWEndpoint = .hostPort(host: "100.64.1.2", port: 38000),
-         advertiseE2E: Bool = false, badCapability: Bool = false, acknowledge: String? = nil) {
+         advertiseE2E: Bool = false, badCapability: Bool = false, acknowledge: String? = nil,
+         cloudVoice: Bool? = nil) {
+        self.cloudVoice = cloudVoice
         self.acknowledge = acknowledge
         self.corruptRoute = corruptRoute
         self.expectedEndpoint = endpoint
@@ -2827,8 +2893,8 @@ private actor ManualPairingPeerProbe {
     }
     func service() -> SamsungPairingService {
         SamsungPairingService(endpoint: expectedEndpoint, sessionID: "fixture-session",
-            serverPublicKey: key.publicKey.rawRepresentation, expiresAt: Date().addingTimeInterval(120),
-            supportsPairingClientID: acknowledge != nil)
+            serverPublicKey: key.publicKey.rawRepresentation, expiresAt: Date(timeIntervalSince1970: Double(expires)/1000),
+            proof: proof, supportsE2ESMS: true, supportsPairingClientID: true)
     }
     func clientID() throws -> String {
         let data = try XCTUnwrap(lastRegistration)
@@ -2837,18 +2903,18 @@ private actor ManualPairingPeerProbe {
     }
     func exchange(endpoint: NWEndpoint, body: Data, method: String, path: String, timeout: TimeInterval) throws -> Data {
         guard endpoint == expectedEndpoint else { throw URLError(.badURL) }
-        if method == "GET", path == "/pair/v1/info" {
-            var info: [String: Any] = ["product": "airsim-pair", "version": 1,
+        if method == "GET", path == "/pair/v2/info" {
+            var info: [String: Any] = ["product": "airsim-pair", "version": 2, "server_proof": proof.base64EncodedString(),
                 "session_id": "fixture-session", "server_public_key": key.publicKey.rawRepresentation.base64EncodedString(),
-                "expires_at": Date().addingTimeInterval(120).timeIntervalSince1970 * 1000]
+                "expires_at": expires]
             if acknowledge != nil { info["capabilities"] = ["pairing_client_id": 1] }
             if advertiseE2E { info["capabilities"] = ["e2e_sms": 1] }
             if badCapability { info["capabilities"] = ["e2e_sms": "1", "x": [1]] }
             return try JSONSerialization.data(withJSONObject: info)
         }
-        guard method == "POST", path == "/pair/v1/claim",
+        guard method == "POST", path == "/pair/v2/claim",
               let claim = try JSONSerialization.jsonObject(with: body) as? [String: Any],
-              claim["want_direct_route"] as? Bool == true || acknowledge != nil,
+              claim["want_direct_route"] == nil, claim["version"] as? Int == 2,
               claim["session_id"] as? String == "fixture-session",
               let clientKeyText = claim["client_public_key"] as? String,
               let sealedText = claim["sealed_registration"] as? String else { throw URLError(.badServerResponse) }
@@ -2858,14 +2924,30 @@ private actor ManualPairingPeerProbe {
         }
         let publicKey = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: decode(clientKeyText))
         let shared = try key.sharedSecretFromKeyAgreement(with: publicKey)
-        let aes = shared.hkdfDerivedSymmetricKey(using: SHA256.self, salt: Data("fixture-session".utf8),
-            sharedInfo: Data("AirSIMPair/v1:123456".utf8), outputByteCount: 32)
+        func derive(_ purpose: String) -> SymmetricKey {
+            PersonalPairing.derive(shared, code: code, session: "fixture-session", server: key.publicKey.rawRepresentation,
+                client: publicKey.rawRepresentation, purpose: purpose)
+        }
+        func receipt(_ result: [String: Any]) throws -> Data {
+            var fields = result
+            fields["status"] = 200
+            fields["server_time"] = Date().timeIntervalSince1970 * 1000
+            let json = try JSONSerialization.data(withJSONObject: fields)
+            let box = try AES.GCM.seal(json, using: derive("receipt"), authenticating: Data("fixture-session".utf8))
+            return try JSONSerialization.data(withJSONObject: ["sealed_receipt": PersonalPairing.encode(try XCTUnwrap(box.combined))])
+        }
+        let aes = derive("claim")
         let plaintext = try AES.GCM.open(AES.GCM.SealedBox(combined: decode(sealedText)), using: aes,
                                          authenticating: Data("fixture-session".utf8))
         lastRegistration = plaintext
         let registration = try XCTUnwrap(JSONSerialization.jsonObject(with: plaintext) as? [String: Any])
-        XCTAssertTrue(registration["local_mode"] as? Bool == true)
-        XCTAssertNil(registration["relay_url"])
+        if cloudVoice == nil {
+            XCTAssertTrue(registration["local_mode"] as? Bool == true)
+            XCTAssertNil(registration["relay_url"])
+        } else {
+            XCTAssertEqual(registration["relay_url"] as? String, "https://relay.invalid")
+            XCTAssertFalse(registration.keys.contains { $0.contains("voice") })
+        }
         let encodedSecret = try XCTUnwrap(registration["vowlan_secret"] as? String)
         XCTAssertEqual(decode(encodedSecret), secret)
         XCTAssertNil(claim["pairing_client_id"])
@@ -2875,19 +2957,24 @@ private actor ManualPairingPeerProbe {
             let hmac = HMAC<SHA256>.authenticationCode(for: Data(text.utf8), using: SymmetricKey(data: secret))
             var result: [String: Any] = ["configured": true, "agent_id": acknowledge,
                 "device_name": "Xiaomi M2004J19C", "registration_proof": E2ESMS.base64URL(Data(hmac))]
+            if cloudVoice == true { result["voice_version"] = 1 }
             if corruptRoute {
                 result["control_port"] = 39001
                 result["pcm_port"] = 39002
                 result["route_proof"] = "bad"
             }
-            return try JSONSerialization.data(withJSONObject: result)
+            return try receipt(result)
         }
-        XCTAssertNil(registration["pairing_client_id"])
+        XCTAssertNotNil(registration["pairing_client_id"])
+        let digest = SHA256.hash(data: plaintext).map { String(format: "%02x", $0) }.joined()
+        let text = "AIRSIM-PAIR-ACK1\nfixture-session\n\(clientKeyText)\nfixture-agent\n\(digest)"
+        let hmac = HMAC<SHA256>.authenticationCode(for: Data(text.utf8), using: SymmetricKey(data: secret))
         let canonical = "AIRSIM-DIRECT1\nfixture-session\n\(clientKeyText)\nfixture-agent\n39001\n39002"
         let proof = Data(HMAC<SHA256>.authenticationCode(for: Data(canonical.utf8), using: SymmetricKey(data: secret)))
             .base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
-        return try JSONSerialization.data(withJSONObject: ["configured": true, "agent_id": "fixture-agent",
-            "control_port": corruptRoute ? 39003 : 39001, "pcm_port": 39002, "route_proof": proof])
+        return try receipt(["configured": true, "agent_id": "fixture-agent",
+            "registration_proof": PersonalPairing.encode(Data(hmac)), "control_port": corruptRoute ? 39003 : 39001,
+            "pcm_port": 39002, "route_proof": proof])
     }
 }
 
@@ -3066,18 +3153,18 @@ final class AirSIMTests: XCTestCase {
         let peer = try LocalPairingHTTPProbe(response: Data("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".utf8))
         let endpoint = try await peer.start()
         defer { peer.stop() }
-        let data = try await SamsungPairingClient.networkTransport(endpoint, Data(), "GET", "/pair/v1/info", 3)
+        let data = try await SamsungPairingClient.networkTransport(endpoint, Data(), "GET", "/pair/v2/info", 3)
         XCTAssertEqual(data, Data("{}".utf8))
         let silent = try LocalPairingHTTPProbe(response: nil)
         let silentEndpoint = try await silent.start()
         defer { silent.stop() }
         do {
-            _ = try await SamsungPairingClient.networkTransport(silentEndpoint, Data(), "GET", "/pair/v1/info", 0.1)
+            _ = try await SamsungPairingClient.networkTransport(silentEndpoint, Data(), "GET", "/pair/v2/info", 0.1)
             XCTFail("silent peer must time out")
         } catch {
             XCTAssertEqual(error as? SamsungPairingClientError, .timedOut)
         }
-        let cancelled = Task { try await SamsungPairingClient.networkTransport(silentEndpoint, Data(), "GET", "/pair/v1/info", 10) }
+        let cancelled = Task { try await SamsungPairingClient.networkTransport(silentEndpoint, Data(), "GET", "/pair/v2/info", 10) }
         cancelled.cancel()
         do { _ = try await cancelled.value; XCTFail("cancelled request must finish") }
         catch { XCTAssertTrue(error is CancellationError) }
@@ -3086,27 +3173,23 @@ final class AirSIMTests: XCTestCase {
         let peer = ManualPairingPeerProbe()
         let registration = AgentPushRegistration.local(vowlanSecret: Data(0..<32).base64EncodedString())
         let address = try SamsungManualPairingAddress(host: "100.64.1.2", port: "38000")
-        let result = try await SamsungPairingClient.pairManually(address: address, code: "123456", registration: registration,
+        let result = try await SamsungPairingClient.pairManually(address: address, code: "0123456789ABCDEFGHJKMNPQRS", registration: registration,
             transport: { endpoint, body, method, path, timeout in
                 try await peer.exchange(endpoint: endpoint, body: body, method: method, path: path, timeout: timeout)
             })
         XCTAssertEqual(result.route, .init(agentID: "fixture-agent", host: "100.64.1.2", controlPort: 39001, pcmPort: 39002))
         let corrupt = ManualPairingPeerProbe(corruptRoute: true)
-        do {
-            _ = try await SamsungPairingClient.pairManually(address: address, code: "123456", registration: registration,
+        let withoutRoute = try await SamsungPairingClient.pairManually(address: address, code: "0123456789ABCDEFGHJKMNPQRS", registration: registration,
                 transport: { endpoint, body, method, path, timeout in
                     try await corrupt.exchange(endpoint: endpoint, body: body, method: method, path: path, timeout: timeout)
                 })
-            XCTFail("tampered port must not become a dial route")
-        } catch {
-            XCTAssertEqual(error as? SamsungPairingClientError, .directGatewayUnavailable)
-        }
+        XCTAssertNil(withoutRoute.route, "tampered port must not become a dial route")
     }
     func testManualClaimCarriesKeyOnlyWhenNegotiated() async throws {
         let registration = AgentPushRegistration.local(vowlanSecret: Data(0..<32).base64EncodedString())
         let address = try SamsungManualPairingAddress(host: "100.64.1.2", port: "38000")
         func pair(_ peer: ManualPairingPeerProbe, offer: Bool) async throws -> (SymmetricKey?, [String: Any]) {
-            let result = try await SamsungPairingClient.pairManually(address: address, code: "123456",
+            let result = try await SamsungPairingClient.pairManually(address: address, code: "0123456789ABCDEFGHJKMNPQRS",
                 registration: registration, offerE2E: offer,
                 transport: { endpoint, body, method, path, timeout in
                     try await peer.exchange(endpoint: endpoint, body: body, method: method, path: path, timeout: timeout)
@@ -3122,10 +3205,10 @@ final class AirSIMTests: XCTestCase {
         XCTAssertEqual(E2ESMS.data(base64URL: encoded), sentKey?.withUnsafeBytes { Data($0) })
         XCTAssertEqual(claim["vowlan_secret"] as? String, registration.vowlanSecret)
         XCTAssertEqual(claim["local_mode"] as? Bool, true)
-        // Only one side supports it, or the capability is malformed: pair without a key.
+        // The authenticated Personal v2 protocol fixes both capabilities.
         for (peer, offer) in [(ManualPairingPeerProbe(advertiseE2E: true), false),
-                              (ManualPairingPeerProbe(), true),
-                              (ManualPairingPeerProbe(badCapability: true), true)] {
+                              (ManualPairingPeerProbe(), false),
+                              (ManualPairingPeerProbe(badCapability: true), false)] {
             let (key, claim) = try await pair(peer, offer: offer)
             XCTAssertNil(key)
             XCTAssertNil(claim["e2e_key"])
@@ -3574,7 +3657,7 @@ final class AirSIMTests: XCTestCase {
             AirSIMLiveActivityActionURL.make(
                 action: .hangup, callID: "android-call-7"
             ),
-            url
+            URL(string: "airsim-personal://call/hangup?call_id=android-call-7")
         )
     }
 
@@ -4847,63 +4930,16 @@ final class AirSIMTests: XCTestCase {
         XCTAssertGreaterThan(AirSIMAPI.voWLANDialTimeout, 12)
     }
 
-    func testMaintainerBundleUsesDedicatedRelayFallback() {
-        XCTAssertEqual(
-            RelayConfiguration.effectiveURL(
-                stored: nil,
-                buildSetting: "",
-                bundleID: "com.eric3u.airsim"
-            ),
-            "https://airsim-push.remotepilot.site"
-        )
-        XCTAssertEqual(
-            RelayConfiguration.effectiveURL(
-                stored: nil,
-                buildSetting: "",
-                bundleID: "org.example.airsim"
-            ),
-            ""
-        )
-        XCTAssertEqual(
-            RelayConfiguration.effectiveURL(
-                stored: "https://push.remotepilot.site/",
-                buildSetting: "",
-                bundleID: "com.eric3u.airsim"
-            ),
-            "https://airsim-push.remotepilot.site"
-        )
-        XCTAssertEqual(
-            RelayConfiguration.effectiveURL(
-                stored: "https://push.remotepilot.site/",
-                buildSetting: "",
-                bundleID: "org.example.airsim"
-            ),
-            "https://push.remotepilot.site/"
-        )
-        XCTAssertEqual(
-            RelayConfiguration.effectiveURL(
-                stored: "http://airsim-push.remotepilot.site",
-                buildSetting: "",
-                bundleID: "com.eric3u.airsim"
-            ),
-            "https://airsim-push.remotepilot.site"
-        )
-        XCTAssertEqual(
-            RelayConfiguration.effectiveURL(
-                stored: "https:",
-                buildSetting: "",
-                bundleID: "com.eric3u.airsim"
-            ),
-            "https://airsim-push.remotepilot.site"
-        )
-        XCTAssertEqual(
-            RelayConfiguration.effectiveURL(
-                stored: nil,
-                buildSetting: "http:",
-                bundleID: "com.eric3u.airsim"
-            ),
-            "https://airsim-push.remotepilot.site"
-        )
+    func testPrivateRelayDoesNotFallbackOrInferFromSignature() {
+        for bundle in ["com.eric3u.airsim", "com.example.private"] {
+            XCTAssertEqual(RelayConfiguration.effectiveURL(stored: nil, buildSetting: nil, bundleID: bundle), "")
+            let local = "https://127.0.0.1:18443"
+            XCTAssertEqual(RelayConfiguration.effectiveURL(stored: nil, buildSetting: local, bundleID: bundle), local)
+            for invalid in ["", "https:", "http://127.0.0.1", "https://user@localhost", "https://localhost?x"] {
+                XCTAssertEqual(RelayConfiguration.effectiveURL(stored: invalid, buildSetting: local, bundleID: bundle), "")
+            }
+            XCTAssertEqual(RelayConfiguration.effectiveURL(stored: local, buildSetting: "https://other.invalid", bundleID: bundle), local)
+        }
     }
 
     func testRelayHealthRequiresAirSIMServiceIdentity() {
@@ -5264,6 +5300,12 @@ final class AirSIMTests: XCTestCase {
                 agentKind: "standalone", cloudOnline: false, vowlanOnline: false,
                 bluetoothOnline: true, isCurrent: true
             ),
+            // Number-visible pages contain four rows. The fifth phone
+            // exercises a real page boundary instead of wrapping to page zero.
+            AndroidAgentPresentation(id: "extra-a", deviceName: "A", phoneNumber: nil, agentKind: nil,
+                cloudOnline: false, vowlanOnline: false, isCurrent: false),
+            AndroidAgentPresentation(id: "extra-b", deviceName: "B", phoneNumber: nil, agentKind: nil,
+                cloudOnline: false, vowlanOnline: false, isCurrent: false),
             AndroidAgentPresentation(
                 id: "xiaomi", deviceName: "小米 15 Pro", phoneNumber: nil,
                 agentKind: "standalone", cloudOnline: true, vowlanOnline: false,
@@ -5279,7 +5321,7 @@ final class AirSIMTests: XCTestCase {
             idleStartedAt: Date(timeIntervalSince1970: 1)
         )
 
-        XCTAssertEqual(state.agents?.count, 2)
+        XCTAssertEqual(state.agents?.count, 4)
         XCTAssertEqual(state.agents?.filter(\.isCurrent).map(\.id), ["oneplus"])
         XCTAssertEqual(state.agentDeviceName, "一加 12")
         XCTAssertEqual(state.agents?.first(where: { $0.id == "samsung" })?.transport, .vowlan)
@@ -5675,14 +5717,16 @@ final class AirSIMWidgetTests: XCTestCase {
         let url = root.appendingPathComponent("snapshot.json"), store = AirSIMWidgetStore(fileURL: root.appendingPathComponent("snapshot.json"))
         let sample = AirSIMWidgetSnapshot.preview()
         XCTAssertTrue(store.save(sample))
-        XCTAssertEqual(store.load(), sample)
+        var sanitized = sample
+        sanitized.messages?[0].contentPreview = nil
+        XCTAssertEqual(store.load(), sanitized)
         XCTAssertEqual(AirSIMWidgetSnapshot.mask("13812346028"), "138 •••• 6028")
         XCTAssertEqual(AirSIMWidgetSnapshot.mask("10086"), "号码已隐藏")
         XCTAssertFalse(String(decoding: try Data(contentsOf: url), as: UTF8.self).contains("13812346028"))
         try Data("broken".utf8).write(to: url)
         XCTAssertEqual(store.load(), .empty)
         var future = sample; future.version = 99
-        XCTAssertTrue(store.save(future))
+        XCTAssertFalse(store.save(future), "Never overwrite a corrupt protected snapshot")
         XCTAssertEqual(store.load(), .empty)
     }
 
@@ -5940,11 +5984,10 @@ final class EarlyMediaNegotiationTests: XCTestCase {
                 return peers.count
             }
             peer.start(queue: queue)
-            peer.receive(minimumIncompleteLength: handshake.count, maximumLength: handshake.count) { data, _, _, _ in
-                guard let data else { return }
+            LANPeer.accept(peer, root: Data(repeating: 0x37, count: 32)) { data, records in
                 XCTAssertEqual(data, handshake)
                 let frame = Data(repeating: UInt8(attempt), count: 320)
-                peer.send(content: Data("AIRSIMREADY".utf8) + frame, completion: .contentProcessed { _ in })
+                peer.send(content: try! records.frame(Data("AIRSIMREADY".utf8)) + records.frame(frame), completion: .contentProcessed { _ in })
             }
         }
         listener.start(queue: queue)
@@ -5954,7 +5997,7 @@ final class EarlyMediaNegotiationTests: XCTestCase {
         }
         await fulfillment(of: [listening], timeout: 3)
         var permissions = [Bool]()
-        let transport = NetworkPCMTransport(host: "127.0.0.1", port: try XCTUnwrap(listener.port),
+        let transport = NetworkPCMTransport(root: Data(repeating: 0x37, count: 32), host: "127.0.0.1", port: try XCTUnwrap(listener.port),
             handshakeSequence: PCMHandshakeSequence { handshake }, usesTLS: false, isOverlayHost: false,
             authorizeRecovery: { beforeHandshake in
                 permissions.append(beforeHandshake)
@@ -6006,14 +6049,14 @@ final class EarlyMediaNegotiationTests: XCTestCase {
         listener.newConnectionHandler = { peer in
             peers.withLock { $0.append(peer) }
             peer.start(queue: DispatchQueue(label: "test.bounded-pcm"))
-            peer.receive(minimumIncompleteLength: 1, maximumLength: 1) { _, _, _, _ in
-                peer.send(content: Data("AIRSIMREADY".utf8), completion: .contentProcessed { _ in })
+            LANPeer.accept(peer, root: Data(repeating: 0x37, count: 32)) { _, records in
+                peer.send(content: try! records.frame(Data("AIRSIMREADY".utf8)), completion: .contentProcessed { _ in })
             }
         }
         listener.start(queue: .main)
         defer { listener.cancel(); peers.withLock { $0.forEach { $0.cancel() } } }
         await fulfillment(of: [listening], timeout: 3)
-        let transport = NetworkPCMTransport(host: "127.0.0.1", port: try XCTUnwrap(listener.port),
+        let transport = NetworkPCMTransport(root: Data(repeating: 0x37, count: 32), host: "127.0.0.1", port: try XCTUnwrap(listener.port),
             handshakeSequence: PCMHandshakeSequence { Data([1]) }, usesTLS: false, isOverlayHost: false,
             authorizeRecovery: { _ in .retry }, uptime: { clock.withLock { $0 } }, onPCM: { _ in },
             onEvent: { event in
@@ -6060,10 +6103,10 @@ final class EarlyMediaNegotiationTests: XCTestCase {
         listener.stateUpdateHandler = { if case .ready = $0 { listening.fulfill() } }
         listener.newConnectionHandler = { peer in
             peer.start(queue: queue)
-            peer.receive(minimumIncompleteLength: handshake.count, maximumLength: handshake.count) { data, _, _, _ in
+            LANPeer.accept(peer, root: Data(repeating: 0x37, count: 32)) { data, records in
                 XCTAssertEqual(data, handshake)
                 XCTAssertTrue(String(decoding: handshake, as: UTF8.self).hasPrefix("AIRSIMEM1 "))
-                peer.send(content: Data("AIRSIMREADY".utf8) + frame, completion: .contentProcessed { _ in })
+                peer.send(content: try! records.frame(Data("AIRSIMREADY".utf8)) + records.frame(frame), completion: .contentProcessed { _ in })
                 peer.receive(minimumIncompleteLength: 1, maximumLength: 4096) { data, _, _, _ in
                     if data?.isEmpty == false { uplink.fulfill() }
                     peer.cancel()
@@ -6073,7 +6116,7 @@ final class EarlyMediaNegotiationTests: XCTestCase {
         listener.start(queue: queue)
         defer { listener.cancel() }
         await fulfillment(of: [listening], timeout: 3)
-        let transport = NetworkPCMTransport(host: "127.0.0.1", port: try XCTUnwrap(listener.port),
+        let transport = NetworkPCMTransport(root: Data(repeating: 0x37, count: 32), host: "127.0.0.1", port: try XCTUnwrap(listener.port),
             handshakeSequence: PCMHandshakeSequence { handshake },
             usesTLS: false, isOverlayHost: false, receiveOnly: true,
             onPCM: { data in XCTAssertEqual(data, frame); received.fulfill() },
@@ -6171,7 +6214,7 @@ final class SettingsNavigationPolicyTests: XCTestCase {
             XCTAssertNil(AirSIMSettingsPolicy.validRelayURL(raw), raw)
         }
         XCTAssertEqual(AirSIMSettingsPolicy.validRelayURL(" https://relay.example.com/api \n"), "https://relay.example.com/api")
-        XCTAssertEqual(AirSIMSettingsPolicy.validRelayURL("http://192.168.1.2:8787"), "http://192.168.1.2:8787")
+        XCTAssertNil(AirSIMSettingsPolicy.validRelayURL("http://192.168.1.2:8787"))
         XCTAssertEqual(AirSIMSettingsPolicy.validRelayURL("https://[::1]:8443"), "https://[::1]:8443")
     }
 
@@ -8016,4 +8059,160 @@ final class DistributionResourcesTests: XCTestCase {
         let license = try XCTUnwrap(Bundle.main.url(forResource: "AirSIM-Licenses", withExtension: "txt"))
         XCTAssertFalse(try String(contentsOf: license, encoding: .utf8).isEmpty)
     }
+}
+
+final class PersonalClientTests: XCTestCase {
+    func testMediaCannotLeaveThePrivateRelayAuthority() throws {
+        let base = "https://127.0.0.1:18443"
+        XCTAssertTrue(RelayConfiguration.allowsMedia(try XCTUnwrap(URL(string: "wss://127.0.0.1:18443/media")), relay: base))
+        for url in ["wss://127.0.0.1/media", "ws://127.0.0.1:18443/media", "wss://third.invalid:18443/media"] {
+            XCTAssertFalse(RelayConfiguration.allowsMedia(try XCTUnwrap(URL(string: url)), relay: base))
+        }
+    }
+
+    func testMediaBearerIsBoundToTheCallAndNeverIncludedInURLs() throws {
+        let id = UUID(), secret = String(repeating: "s", count: 43)
+        let origin = "https://relay.example"
+        let path = "/v1/calls/\(id.uuidString.lowercased())/connect"
+        let endpoint = "wss://relay.example" + path
+        let payload: [String: Any] = ["event": "incoming_call", "call_id": "synthetic",
+            "call_uuid": id.uuidString, "media_url": endpoint, "call_secret": secret]
+        let incoming = try IncomingVoIPCall(userInfo: payload)
+        let outgoing = try IncomingVoIPCall(outgoingCallID: "outgoing", uuid: id, number: "000",
+            secret: secret, mediaURL: XCTUnwrap(URL(string: endpoint)))
+        for call in [incoming, outgoing] {
+            let request = try XCTUnwrap(call.mediaRequest(relay: origin, credential: "fixture"))
+            XCTAssertTrue(request.url?.absoluteString == "wss://relay.example/v2/calls/"+CloudBox.digest(secret)+"/connect?role=iphone")
+            XCTAssertTrue(request.value(forHTTPHeaderField: "Authorization")?.contains(secret) == false)
+            XCTAssertFalse(String(reflecting: call).contains(secret))
+            XCTAssertNil(call.mediaRequest(relay: "https://other.example", credential: "fixture"))
+            XCTAssertNil(call.mediaRequest(relay: origin + ":8443", credential: "fixture"))
+        }
+        for bad in [endpoint + "?token=old", endpoint + "#fragment", "wss://user@relay.example" + path,
+                    "wss://relay.example/v1/calls/\(UUID().uuidString)/connect", "wss://other.example" + path] {
+            var changed = payload
+            changed["media_url"] = bad
+            XCTAssertNil(try IncomingVoIPCall(userInfo: changed).mediaRequest(relay: origin, credential: "fixture"))
+        }
+        var invalid = payload
+        invalid["call_secret"] = secret + "\r\n"
+        XCTAssertNil(try IncomingVoIPCall(userInfo: invalid).mediaRequest(relay: origin, credential: "fixture"))
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let task = session.webSocketTask(with: try XCTUnwrap(incoming.mediaRequest(relay: origin, credential: "fixture")))
+        let target = try XCTUnwrap(URL(string: "https://other.example/"))
+        let redirect = try XCTUnwrap(HTTPURLResponse(url: target, statusCode: 307, httpVersion: nil, headerFields: nil))
+        NoRedirectDelegate.shared.urlSession(session, task: task, willPerformHTTPRedirection: redirect,
+            newRequest: URLRequest(url: target)) { XCTAssertNil($0) }
+    }
+
+    func testOnlyExplicitEncryptedSMSCapabilityAllowsSubmission() {
+        for flag in ["0", "1", "2", "null", "true", "\"1\""] {
+            let payload = Data("""
+            {"ok":true,"service":"airsim-push-relay","version":"0.2.1","capabilities":{"e2e_sms":1,"agent_command_routing":1,"plaintext_sms_out":0,"sealed_cloud":1,"e2e_sms_out":\(flag)}}
+            """.utf8)
+            if flag == "1" {
+                XCTAssertNoThrow(try RelayHealthValidation.encryptedSMS(statusCode: 200, data: payload))
+            } else {
+                XCTAssertThrowsError(try RelayHealthValidation.encryptedSMS(statusCode: 200, data: payload))
+            }
+            XCTAssertThrowsError(try RelayHealthValidation.encryptedSMS(statusCode: 403, data: payload))
+        }
+    }
+
+    @MainActor
+    func testSealedSMSTakesNoPlaintextFallbackOrSecondRoute() throws {
+        for flags in [#"{"plaintext_sms_out":1,"e2e_sms_out":1}"#, #"{"plaintext_sms_out":0}"#,
+                      #"{"e2e_sms_out":1}"#, #"{"e2e_sms":1}"#] {
+            let data = Data("""
+                {"ok":true,"service":"airsim-push-relay","version":"1","capabilities":\(flags)}
+                """.utf8)
+            XCTAssertThrowsError(try RelayHealthValidation.encryptedSMS(statusCode: 200, data: data))
+        }
+        let key = SMSAttempts.key("0000001", UUID().uuidString)
+        XCTAssertTrue(SMSAttempts.enter(key))
+        defer { SMSAttempts.leave(key); try? SMSAttempts.save(nil, key: key) }
+        XCTAssertFalse(SMSAttempts.enter(key))
+        let request = SMSAttempts.Attempt(id: UUID(), date: Date(), agent: "fixture")
+        try SMSAttempts.save(request, key: key)
+        XCTAssertEqual(try SMSAttempts.pending(key)?.id, request.id)
+        var expired = request
+        expired.date = Date().addingTimeInterval(-601)
+        try SMSAttempts.save(expired, key: key)
+        XCTAssertNil(try SMSAttempts.pending(key))
+    }
+
+    func testNoLineSubstitutionForChangedOrAmbiguousAccount() throws {
+        let choice = RecentCallDialTarget(agentID: "one", simAccount: "a", slotIndex: 1)
+        let slots = try JSONDecoder().decode([AndroidSIMSlot].self, from: Data("""
+        [{"id":"a","label":"SIM 2","slot_index":1},{"id":"a","label":"SIM 1","slot_index":0}]
+        """.utf8))
+        XCTAssertTrue(choice.permits(agentID: "one", slots: [slots[0]]))
+        XCTAssertFalse(choice.permits(agentID: "one", slots: [slots[1]]))
+        XCTAssertFalse(choice.permits(agentID: "one", slots: slots))
+        XCTAssertFalse(choice.permits(agentID: "two", slots: [slots[0]]))
+        XCTAssertFalse(choice.permits(agentID: "one", slots: []))
+    }
+
+    func testRestoresThreeDestinations() {
+        XCTAssertEqual(PhoneTab.allCases, [.phone, .messages, .settings])
+        XCTAssertEqual(PhoneTab.restoring("设置"), .settings)
+        XCTAssertEqual(PhoneTab.restoring("拨号"), .phone)
+        XCTAssertEqual(PhoneTab.restoring("短信"), .messages)
+    }
+
+    #if targetEnvironment(simulator)
+    @MainActor
+    func testLoopbackRelayRegistration() async throws {
+        let file = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("local-relay-fixture.json")
+        try XCTSkipUnless(FileManager.default.fileExists(atPath: file.path), "Requires the isolated local Relay fixture")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let json = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any]
+        guard let address = json?["relay_url"] as? String, let url = URLComponents(string: address),
+              url.scheme == "https", url.host == "127.0.0.1", url.user == nil, url.password == nil,
+              let id = json?["device_id"] as? String, let secret = json?["device_secret"] as? String,
+              let voip = json?["voip_token"] as? String, let alert = json?["alert_token"] as? String,
+              json?["bundle_id"] as? String == "test.local.airsim", json?["environment"] as? String == "sandbox",
+              PushDeviceIdentity.deviceID(deviceSecret: secret) == id else {
+            XCTFail("Expected a synthetic loopback sandbox registration")
+            return
+        }
+        let registration = AgentPushRegistration(cloudModeEnabled: true, deviceID: id, deviceSecret: secret,
+            token: voip, alertToken: alert, watchVoIPToken: "", watchBundleID: "", liveActivityPushToStartToken: "",
+            bundleID: "test.local.airsim", environment: "sandbox", relayURL: address)
+        let controller = VoIPPushController.shared
+        let version = try await controller.probeRelay(address)
+        XCTAssertFalse(version.isEmpty)
+        do { try await controller.registerDirectlyWithRelay(registration) }
+        catch { XCTFail("Local registration was not confirmed"); return }
+        try await controller.checkCloudSMSPolicy(address: address)
+        if let encoded = json?["sms_test_root"] as? String, let root = Data(base64Encoded: encoded) {
+            let agent = "redmi-synthetic"
+            var binding = VoiceBinding(deviceID: id, agentID: agent, relay: address, root: SymmetricKey(data: root))
+            binding.verified = true
+            for index in 0...1 {
+                let line = RecentCallDialTarget(agentID: agent, simAccount: "synthetic-account-\(index)",
+                                                slotIndex: index, smsSubscription: 41 + index)
+                let number = "00000055110\(index)"
+                let text = index == 0 ? "SIMULATOR-ENGLISH" : String(repeating: "模拟器长短信", count: 200)
+                let key = SMSAttempts.key(number, text)
+                defer { try? SMSAttempts.save(nil, key: key) }
+                let attempt = SMSAttempts.Attempt(id: UUID(), date: Date(), agent: agent)
+                let result = try await controller.submitCloudSMS(to: number, message: text, line: line, key: key,
+                    attempt: attempt, registration: registration, verified: { binding })
+                XCTAssertTrue(result.sent)
+                XCTAssertEqual((result.segments ?? 0) > 1, index == 1)
+                let replay = try XCTUnwrap(SMSAttempts.pending(key))
+                let recovered = try await controller.submitCloudSMS(to: number, message: text, line: line, key: key,
+                    attempt: replay, registration: registration, verified: { binding })
+                XCTAssertTrue(recovered.sent)
+            }
+        }
+        do {
+            _ = try await controller.probeRelay("https://127.0.0.1:1")
+            XCTFail("A failed connection must not use a fallback server")
+        } catch { }
+    }
+    #endif
 }

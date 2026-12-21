@@ -50,6 +50,7 @@ public final class StandaloneAgentService extends Service {
     private volatile long lastHeartbeat;
     private volatile long nextHeartbeatAttempt;
     private final CloudSMSUploader smsUploader = new CloudSMSUploader();
+    private volatile CloudSMSDelivery smsDelivery;
     private long lastCommandPoll;
     private volatile StandaloneWebSocket commandSocket;
     private volatile boolean commandChannelConnected;
@@ -58,7 +59,32 @@ public final class StandaloneAgentService extends Service {
     private final android.content.SharedPreferences.OnSharedPreferenceChangeListener commandPreferences =
             (preferences, key) -> smsSnapshot();
 
+    private record Evidence(long epoch, long at) {}
+    private volatile Evidence heartbeat, poll;
+    private volatile long socketEpoch = -1;
+
+    // In-memory evidence only. Disk timestamps can outlive a pairing or a process.
+    record Link(boolean running, boolean heartbeat, boolean commands, SMSPushStatus smsPush) {}
+    static Link link() {
+        var service = instance;
+        if (service == null || !service.running || service.commandConfiguration == null)
+            return new Link(false, false, false, SMSPushStatus.UNKNOWN);
+        var current = service.commandConfiguration.snapshot();
+        if (current.scope() == null) return new Link(true, false, false, SMSPushStatus.UNKNOWN);
+        long now = android.os.SystemClock.elapsedRealtime();
+        var delivery = service.smsDelivery;
+        return new Link(true, recent(service.heartbeat, current.epoch(), now, 150_000),
+                (service.commandChannelConnected && service.socketEpoch == current.epoch())
+                        || recent(service.poll, current.epoch(), now, 30_000),
+                delivery == null ? SMSPushStatus.UNKNOWN : delivery.status(current.epoch()));
+    }
+
+    private static boolean recent(Evidence item, long epoch, long now, long ttl) {
+        return item != null && item.epoch == epoch && now >= item.at && now - item.at < ttl;
+    }
+
     public static void start(Context context) {
+        if (!HostPreferences.ready()) return;
         try {
             START_GATE.request(() -> context.startForegroundService(
                     new Intent(context, StandaloneAgentService.class)) != null);
@@ -81,12 +107,12 @@ public final class StandaloneAgentService extends Service {
         var snapshot = active.commandConfiguration.snapshot();
         if (snapshot.scope() == null || !active.store.cloudEnabled())
             throw new IllegalStateException("云端未开启或尚未配对，请先检查云端配置");
-        active.relay.postJSON(snapshot.registration(), "/v1/devices/register",
+        if (!HostProfile.PERSONAL) active.relay.postJSON(snapshot.registration(), "/v1/devices/register",
                 RelayRegistrationPayload.forRelay(snapshot.registration()), 15_000, generation);
         if (!generation.isCurrent() || !active.commandConfiguration.isCurrent(snapshot))
             throw new IllegalStateException("连接配置已变更，请重新发送");
         try {
-            active.sendHeartbeat(snapshot.registration(), generation);
+            active.sendHeartbeat(snapshot, generation);
             active.nextHeartbeatAttempt = 0;
         } catch (Exception error) {
             active.nextHeartbeatAttempt = android.os.SystemClock.elapsedRealtime()
@@ -98,7 +124,24 @@ public final class StandaloneAgentService extends Service {
         BridgeLog.info("standalone_manual_heartbeat_accepted");
     }
 
+    static void clearPrivateEvents() {
+        CALL_EVENTS.clear();
+        var active = instance;
+        if (active != null) {
+            active.lastHeartbeat = 0;
+            active.nextHeartbeatAttempt = 0;
+            StandaloneWebSocket socket = active.commandSocket;
+            if (socket != null) socket.close();
+        }
+    }
+
     static void enqueueCallEvent(Context context, String json) {
+        if (HostProfile.PERSONAL) {
+            try {
+                String route = PrivateCloud.route(context, new StandaloneAgentStore(context).registration());
+                json = new JSONObject(json).put("_route", route).toString();
+            } catch (Exception unverified) { return; }
+        }
         if (!CALL_EVENTS.add(json)) return;
         start(context);
         StandaloneAgentService active = instance;
@@ -112,13 +155,14 @@ public final class StandaloneAgentService extends Service {
         startForeground(BridgeNotification.WATCHDOG_ID,
                 BridgeNotification.startup(this, "内置 Agent 正在启动"),
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING);
+        if (!HostPreferences.ready()) { stopSelf(); return; }
         store = new StandaloneAgentStore(this);
-        relay = new StandaloneRelayClient();
+        relay = new StandaloneRelayClient(HostProfile.PERSONAL);
         running = true;
         instance = this;
         START_GATE.created(this);
         commandConfiguration = new RelayCommandConfiguration<>(store::registration, this::commandScope, commandRetry);
-        getSharedPreferences("standalone_agent", MODE_PRIVATE).registerOnSharedPreferenceChangeListener(commandPreferences);
+        HostPreferences.open(this, "standalone_agent").registerOnSharedPreferenceChangeListener(commandPreferences);
         ShizukuBridgeManager.get(this).ensureStarted();
         SimSlotJson.startSignals(this);
         SIMSlotObserver.start(this, () -> {
@@ -132,7 +176,7 @@ public final class StandaloneAgentService extends Service {
         BridgeLog.info("standalone_agent_created");
     }
 
-    @Override public int onStartCommand(Intent intent, int flags, int startId) { return START_STICKY; }
+    @Override public int onStartCommand(Intent intent, int flags, int startId) { return running ? START_STICKY : START_NOT_STICKY; }
     @Override public IBinder onBind(Intent intent) { return null; }
 
     /**
@@ -142,14 +186,14 @@ public final class StandaloneAgentService extends Service {
      */
     @Override protected void dump(FileDescriptor fd, PrintWriter writer, String[] args) {
         long now = android.os.SystemClock.elapsedRealtime();
-        if (args != null && Arrays.asList(args).contains("simulate-unauthorized")) {
+        if (!HostProfile.PERSONAL && args != null && Arrays.asList(args).contains("simulate-unauthorized")) {
             registrationRecovery.onFailure(new RelayHTTPException(401, "simulated by dumpsys"), now);
         }
         writer.println("relay_recovery " + registrationRecovery.describe(now));
         if (args != null && Arrays.asList(args).contains("sms-preflight")) {
             writer.println("sms_preflight " + ShizukuBridgeManager.get(this).smsPreflight());
         }
-        if (args != null && Arrays.asList(args).contains("sim-mapping")) {
+        if (!HostProfile.PERSONAL && args != null && Arrays.asList(args).contains("sim-mapping")) {
             // Read-only diagnostics: never expose account keys, ICCIDs, numbers or messages.
             writer.println("sim_mapping caller=" + android.os.Binder.getCallingUid()
                     + " self=" + android.os.Process.myUid());
@@ -199,7 +243,7 @@ public final class StandaloneAgentService extends Service {
                 if (now - lastHeartbeat >= 120_000 &&
                         android.os.SystemClock.elapsedRealtime() >= nextHeartbeatAttempt) {
                     try {
-                        sendHeartbeat(registration);
+                        sendHeartbeat(snapshot, RelayEgressGate.shared.generation());
                         nextHeartbeatAttempt = 0;
                         registrationRecovery.onAuthenticated();
                     } catch (Exception heartbeatError) {
@@ -236,6 +280,7 @@ public final class StandaloneAgentService extends Service {
     }
 
     private void syncRegistration(JSONObject registration) throws Exception {
+        if (HostProfile.PERSONAL) return; // Only Duo owns Apple token registration.
         JSONObject payload = RelayRegistrationPayload.forRelay(registration);
         int hash = RelayRegistrationPayload.syncKey(registration).hashCode();
         // A Relay 401 means the device record is gone; re-post the unchanged registration. The
@@ -252,11 +297,9 @@ public final class StandaloneAgentService extends Service {
         BridgeLog.info("standalone_relay_registration_synced");
     }
 
-    private void sendHeartbeat(JSONObject registration) throws Exception {
-        sendHeartbeat(registration, RelayEgressGate.shared.generation());
-    }
-
-    private void sendHeartbeat(JSONObject registration, RelayEgressGate.Generation generation) throws Exception {
+    private void sendHeartbeat(RelayCommandConfiguration.Snapshot<JSONObject> snapshot,
+                               RelayEgressGate.Generation generation) throws Exception {
+        JSONObject registration = snapshot.registration();
         JSONObject heartbeat = identity(registration)
                 .put("battery", AndroidBatteryStatus.snapshot(this))
                 .put("event", "agent_heartbeat").put("agent_version", "standalone-0.1.0")
@@ -271,8 +314,13 @@ public final class StandaloneAgentService extends Service {
                 .put("at_ok", true).put("cellular_state", "registered")
                 .put("cellular_registration", "Android Telecom")
                 .put("cellular_recovery", "not_required").put("ecm_carrier", "android-default");
-        relay.postJSON(registration, "/v1/events/heartbeat", heartbeat, 12_000, generation);
+        if (HostProfile.PERSONAL) HostProfile.smsRoster(this, registration, heartbeat);
+        if (HostProfile.PERSONAL) relay.postJSON(registration, "/v2/events/update",
+                PrivateCloud.update(this, registration, heartbeat), 12_000, generation);
+        else relay.postJSON(registration, "/v1/events/heartbeat", heartbeat, 12_000, generation);
         lastHeartbeat = System.currentTimeMillis();
+        if (HostProfile.PERSONAL)
+            this.heartbeat = new Evidence(snapshot.epoch(), android.os.SystemClock.elapsedRealtime());
         store.recordHeartbeat();
     }
 
@@ -281,14 +329,25 @@ public final class StandaloneAgentService extends Service {
         if (!generation.isCurrent()) return;
         if (!commandConfiguration.isCurrent(snapshot)) return;
         JSONObject registration = snapshot.registration();
-        JSONObject batch = relay.postJSON(registration, "/v2/commands/pull", identity(registration), 12_000);
+        String route = HostProfile.PERSONAL ? PrivateCloud.route(this,registration) : agentID(registration);
+        JSONObject batch = relay.postJSON(registration, "/v2/commands/pull",
+                HostProfile.PERSONAL ? new JSONObject().put("route",route) : identity(registration), 12_000, generation);
         JSONArray commands = batch.optJSONArray("commands");
         if (commands == null) return;
+        if (HostProfile.PERSONAL)
+            poll = new Evidence(snapshot.epoch(), android.os.SystemClock.elapsedRealtime());
         for (int index = 0; index < commands.length(); index++) {
             if (!generation.isCurrent()) return;
             if (!commandConfiguration.isCurrent(snapshot)) return;
             JSONObject command = commands.getJSONObject(index);
-            if (!agentID(registration).equals(command.optString("target_agent_id"))) continue;
+            if (!route.equals(command.optString("target_agent_id"))) continue;
+            if (HostProfile.PERSONAL) {
+                JSONObject receipt = receiveSealed(registration,command,
+                        () -> generation.isCurrent() && commandConfiguration.isCurrent(snapshot));
+                if (receipt != null) relay.postJSON(registration, "/v2/commands/complete",
+                        receipt.put("route", route), 12_000, generation);
+                continue;
+            }
             String commandID = command.optString("command_id", "").toLowerCase();
             if (commandID.isBlank() || completedCommands.contains(commandID)) continue;
             JSONObject result;
@@ -304,7 +363,7 @@ public final class StandaloneAgentService extends Service {
                 }
             } catch (Exception error) {
                 result = new JSONObject().put("command_id", commandID).put("status", "failed")
-                        .put("error", DebugRedactor.sanitize(error.getMessage()));
+                        .put("error", HostProfile.PERSONAL ? "command_failed" : DebugRedactor.sanitize(error.getMessage()));
             }
             JSONObject completion = identity(registration);
             for (String key : new String[]{"command_id", "status", "result", "error"}) {
@@ -315,6 +374,12 @@ public final class StandaloneAgentService extends Service {
             relay.postJSON(registration, "/v2/commands/complete", completion, 12_000);
             rememberCompleted(commandID);
         }
+    }
+
+    private JSONObject receiveSealed(JSONObject registration, JSONObject command,
+                                     java.util.function.BooleanSupplier live) {
+        try { return PrivateCloud.execute(this, registration, command, live); }
+        catch (Exception invalid) { return null; } // No untrusted echo, plaintext error or fallback.
     }
 
     private void commandLoop() {
@@ -341,12 +406,19 @@ public final class StandaloneAgentService extends Service {
                 URI endpoint = URI.create("wss://" + relayURI.getRawAuthority()
                         + "/v2/devices/" + deviceID + "/commands/connect?agent_id="
                         + URLEncoder.encode(agentID(registration), "UTF-8").replace("+", "%20"));
+                String credential = registration.getString("device_secret");
+                if (HostProfile.PERSONAL) {
+                    String path = "/v2/commands/connect?route=" + PrivateCloud.route(this, registration);
+                    endpoint = URI.create("wss://" + relayURI.getRawAuthority() + path);
+                    credential = new RelayProof(credential,"GET",path,"").token();
+                }
                 final long connectionEpoch = epoch;
-                socket = StandaloneWebSocket.connect(endpoint, registration.getString("device_secret"),
+                socket = StandaloneWebSocket.connect(endpoint, credential,
                         attempt -> commandRetry.attach(connectionEpoch, attempt),
                         () -> (javax.net.ssl.SSLSocket)javax.net.ssl.SSLSocketFactory.getDefault().createSocket());
                 if (!running || !commandRetry.attach(epoch, socket)) continue;
                 commandSocket = socket;
+                if (HostProfile.PERSONAL) socketEpoch = epoch;
                 commandChannelConnected = true;
                 connectedAt = android.os.SystemClock.elapsedRealtime();
                 socket.setReadTimeout(20_000);
@@ -359,6 +431,12 @@ public final class StandaloneAgentService extends Service {
                         JSONObject command = new JSONObject(new String(message.payload(), StandardCharsets.UTF_8));
                         if (!commandConfiguration.isCurrent(snapshot)) break;
                         if (!generation.isCurrent()) break;
+                        if (HostProfile.PERSONAL) {
+                            JSONObject receipt = receiveSealed(registration,command,
+                                    () -> generation.isCurrent() && commandConfiguration.isCurrent(commandSnapshot));
+                            if (receipt != null) socket.writeText(receipt.toString());
+                            continue;
+                        }
                         if (!agentID(registration).equals(command.optString("target_agent_id"))) continue;
                         JSONObject result = StandaloneAgentGateway.get(this).executeCloudCommand(command,
                                 () -> generation.isCurrent() && commandConfiguration.isCurrent(commandSnapshot));
@@ -386,6 +464,11 @@ public final class StandaloneAgentService extends Service {
                 && registration.optBoolean("cloud_enabled",true)) {
             String id = agentID(registration);
             if (RelayCommandRetryState.validAgentID(id)) {
+                if (HostProfile.PERSONAL) {
+                    try { return new JSONArray().put(registration.getString("relay_url"))
+                            .put(registration.getString("device_secret")).put(PrivateCloud.route(this,registration)).toString(); }
+                    catch (Exception unavailable) { return null; }
+                }
                 // Only transport identity participates: SIM, metadata and push-token refreshes do not reconnect.
                 scope = new JSONArray().put(registration.optString("relay_url"))
                         .put(registration.optString("device_id")).put(registration.optString("device_secret"))
@@ -418,8 +501,16 @@ public final class StandaloneAgentService extends Service {
                 String encoded = CALL_EVENTS.peek();
                 if (encoded == null) return;
                 try {
-                    StandaloneCloudMediaManager.get(this).handleCallEvent(
-                            registration, new JSONObject(encoded), relay);
+                    JSONObject event = new JSONObject(encoded);
+                    if (HostProfile.PERSONAL) {
+                        String route = event.getString("_route");
+                        if (!PrivateCloud.route(this,registration).equals(route)) {
+                            CALL_EVENTS.poll();
+                            continue;
+                        }
+                        registration.put("_expected_route",route);
+                    }
+                    StandaloneCloudMediaManager.get(this).handleCallEvent(registration,event,relay);
                     if (!generation.isCurrent()) return;
                     CALL_EVENTS.poll();
                 } catch (Exception error) {
@@ -474,33 +565,51 @@ public final class StandaloneAgentService extends Service {
         JSONObject registration = snapshot.configuration().registration();
         var generation = snapshot.generation();
         StandaloneSMSStore smsStore = new StandaloneSMSStore(this);
-        JSONArray smsPending = smsStore.cloudPending();
         Map<String, JSONObject> events = new LinkedHashMap<>();
         // With an E2E key for this registration every SMS goes up sealed (issue #24), never in plaintext.
         byte[] e2eKey = E2EKeyStore.forRegistration(this, registration);
+        // Missing keys leave the ledger pending. Never build a plaintext payload in Personal.
+        if (HostProfile.PERSONAL && e2eKey == null) return;
+        String target = HostProfile.PERSONAL ? PrivateCloud.queueTarget(this,registration,e2eKey) : null;
+        JSONArray smsPending = smsStore.cloudPending(target);
         E2ESMSCrypto.Keys keys = e2eKey == null ? null : E2ESMSCrypto.keys(e2eKey);
         for (int index = 0; index < smsPending.length(); index++) {
             if (!generation.isCurrent()) return;
             JSONObject source = smsPending.getJSONObject(index);
             String timestamp = CloudSMSUploader.uploadTimestamp(source.optString("timestamp", ""), System.currentTimeMillis());
-            events.put(source.getString("delivery_id"), CloudSMSEvent.body(identity(registration), source, timestamp, keys));
+            JSONObject sms = CloudSMSEvent.body(identity(registration), source, timestamp, keys, HostProfile.PERSONAL);
+            events.put(source.getString("delivery_id"), HostProfile.PERSONAL
+                    ? PrivateCloud.inbox(registration, e2eKey, sms) : sms);
         }
+        long epoch = snapshot.configuration().epoch();
+        if (HostProfile.PERSONAL && (smsDelivery == null || !smsDelivery.current(epoch)))
+            smsDelivery = new CloudSMSDelivery(epoch, generation);
+        CloudSMSDelivery delivery = smsDelivery;
+        java.util.function.BooleanSupplier eligible = () -> running && generation.isCurrent()
+                && commandConfiguration.isCurrent(snapshot.configuration()) && smsTransport.isCurrent(snapshot.epoch())
+                && (!HostProfile.PERSONAL || target.equals(PrivateCloud.queueTarget(this)));
+        CloudSMSDelivery.Request request = id -> {
+            if (!eligible.getAsBoolean()) throw new java.io.IOException("stale_sms_operation");
+            return relay.post(registration, HostProfile.PERSONAL ? "/v2/events/update" : "/v1/events/sms",
+                    events.get(id), 12_000, generation, smsTransport, snapshot.epoch());
+        };
+        CloudSMSUploader.Sender sender = delivery == null
+                ? id -> request.post(id).json() : delivery.observe(events.keySet(), request);
         // One SMS the Relay refuses or cannot push must neither stall the others nor fail the agent cycle.
-        smsUploader.flush(new ArrayList<>(events.keySet()),
-                id -> relay.postJSON(registration, "/v1/events/sms", events.get(id), 12_000,
-                        generation, smsTransport, snapshot.epoch()),
+        smsUploader.flush(new ArrayList<>(events.keySet()), sender,
                 new CloudSMSUploader.Ledger() {
                     public void settled(String id) throws Exception {
-                        if (generation.isCurrent() && commandConfiguration.isCurrent(snapshot.configuration()) && smsTransport.isCurrent(snapshot.epoch()))
+                        if (eligible.getAsBoolean()) {
                             smsStore.markCloudSent(id);
+                            if (delivery != null) BridgeLog.info("standalone_sms_upload_confirmed receipt=" + delivery.receipt());
+                        }
                     }
                     public void rejected(String id) throws Exception {
-                        if (generation.isCurrent() && commandConfiguration.isCurrent(snapshot.configuration()) && smsTransport.isCurrent(snapshot.epoch()))
+                        if (eligible.getAsBoolean())
                             smsStore.markCloudRejected(id);
                     }
                 }, this::smsFailure, android.os.SystemClock::elapsedRealtime,
-                () -> running && generation.isCurrent() && commandConfiguration.isCurrent(snapshot.configuration())
-                        && smsTransport.isCurrent(snapshot.epoch()), keys != null);
+                eligible, keys != null);
     }
 
     private void smsFailure(Throwable smsError, CloudSMSUploader.Verdict verdict, int attempt, long pauseMillis) {
@@ -527,6 +636,11 @@ public final class StandaloneAgentService extends Service {
     }
 
     private void update(String detail) {
+        if (HostProfile.PERSONAL) {
+            Link link = link();
+            detail = !store.configured() ? "等待配对" : !store.cloudEnabled() ? "云端已关闭"
+                    : link.heartbeat && link.commands ? "云端已连接" : "正在连接云端";
+        }
         long now = System.currentTimeMillis();
         if (!notificationGate.shouldPublish(detail, now)) return;
         getSystemService(android.app.NotificationManager.class).notify(
@@ -539,7 +653,8 @@ public final class StandaloneAgentService extends Service {
         if (instance == this) instance = null;
         START_GATE.destroyed(this);
         eventWorker.shutdownNow();
-        getSharedPreferences("standalone_agent", MODE_PRIVATE).unregisterOnSharedPreferenceChangeListener(commandPreferences);
+        if (commandConfiguration == null) { worker.shutdownNow(); super.onDestroy(); return; }
+        HostPreferences.open(this, "standalone_agent").unregisterOnSharedPreferenceChangeListener(commandPreferences);
         commandConfiguration.stop();
         smsTransport.configure(null);
         StandaloneWebSocket socket = commandSocket;

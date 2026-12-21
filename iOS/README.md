@@ -1,3 +1,5 @@
+> 此自用分支的三页导航、签名、私有 Relay 与隐私边界见 [PERSONAL.md](PERSONAL.md)。下方为上游说明和历史记录。
+
 # AirSIM iOS 与 watchOS
 
 2026-11-08：[Apps v0.9.8.24](../docs/releases/0.9.8.24.md)，iOS／Watch／Widget `0.9.8（175）`。包含云端音频缓冲、兼容端短信加密、SIM 与未接通知和运营商语音开关；AVF Linux Agent 未更新，不能仅通过更新 Bridge 获得新媒体能力。发布及实机验证范围见说明；以下旧版本记录保留追溯。

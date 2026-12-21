@@ -60,6 +60,11 @@ enum SMSConversationPresentation {
         }
     }
 
+    static func deliveryLabel(_ message: SMSMessage, english: Bool, device: String?) -> String {
+        let source = device ?? (english ? "Unknown phone" : "来源设备未知")
+        return source + " · " + deliveryLabel(message, english: english)
+    }
+
     static func deliveryLabel(_ message: SMSMessage, english: Bool) -> String {
         guard english else { return message.simDeliveryLabel }
         let line = E2ESMSPush.simSlot(message.simSlot) ?? "Unknown SIM"

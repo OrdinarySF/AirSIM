@@ -91,11 +91,11 @@ for _ in 0..<agents.count {
 }
 precondition(cycled == Set(agents.map(\.id)))
 var visited: [String] = []
-for page in 0..<LiveActivityAgentPaging.pageCount(for: agents.count) {
+for page in 0..<LiveActivityAgentPaging.pageCount(for: agents.count, pageSize: 4) {
  let snapshot = LiveActivityAgentSnapshot(agent:nil, pairedAgentCount:agents.count, agents:agents, currentID:"agent-99", page:page,
  signals:["agent-99":[.init(id:0,title:"SIM 1",signal:nil,phoneNumber:"13800000000")]])
  precondition((snapshot.currentSIMSignals ?? snapshot.agents.first(where: \.isCurrent)?.simSignals)?.first?.phoneNumber == "13800000000")
- precondition(snapshot.agents.count <= LiveActivityAgentPaging.pageSize)
+ precondition(snapshot.pageSize == 4 && snapshot.agents.count <= snapshot.pageSize)
  precondition(snapshot.pairedAgentCount == 100 && snapshot.deviceName == "Phone 99")
  visited += snapshot.agents.map(\.id)
  let state = AirSIMCallActivityAttributes.ContentState(callID:"",number:"",displayName:"",phase:.standby,
@@ -126,5 +126,5 @@ precondition(decodedWidget.devices.count == 100)
 print("Device capacity checks passed: 100 pairings, reload, rotation/removal, concurrent updates, complete paging, legacy decoding, widget roundtrip")
 ''')
 PYCODE
-xcrun swiftc "$OUT/Auth.swift" "$OUT/Endpoint.swift" "$OUT/Models.swift" "$OUT/main.swift" -o "$OUT/checks"
+xcrun swiftc "$ROOT/Shared/PersonalStorage.swift" "$OUT/Auth.swift" "$OUT/Endpoint.swift" "$OUT/Models.swift" "$OUT/main.swift" -o "$OUT/checks"
 "$OUT/checks"

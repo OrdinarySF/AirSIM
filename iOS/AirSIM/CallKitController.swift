@@ -274,9 +274,6 @@ final class CallKitController: NSObject {
         }
         audioSessionIsActive = false
         resetCurrentCall()
-#if DEBUG
-        debugLog("本地模式已关闭 CallKit")
-#endif
     }
 
     var managesCurrentCall: Bool {
@@ -399,7 +396,6 @@ final class CallKitController: NSObject {
         let record = session.ended(at: matchingPrevious?.endedAt ?? Date(), reason: reason,
             answerAccepted: acceptedAnswerUUID == session.uuid)
         if historyStore.ingestCallHistory([record]) == nil {
-            debugLog("保存系统通话历史失败，等待设备历史同步补全")
         } else {
             historyStore.notifyCallHistoryChanged()
         }
@@ -417,7 +413,6 @@ final class CallKitController: NSObject {
             return
         }
         guard incomingDeduplicator.shouldAccept(callID: call.callID, uuid: call.uuid) else {
-            debugLog("忽略已结束通话的晚到 PushKit 事件")
             completion(nil)
             return
         }
@@ -470,7 +465,8 @@ final class CallKitController: NSObject {
 
     /// Called directly on PushKit's main queue, before returning from its delegate.
     @discardableResult
-    func receiveVoIPPush(_ payload: [AnyHashable: Any],
+    func receiveVoIPPush(_ payload: [AnyHashable: Any], bindings: [VoiceBinding]? = nil,
+        reserve: ((String) -> Bool)? = nil,
         systemReport: RequiredSystemReporter? = nil, systemEnd: ((UUID) -> Void)? = nil,
         completion: @escaping () -> Void) -> IncomingVoIPCall? {
         let report: RequiredSystemReporter = systemReport ?? { [provider] uuid, update, done in
@@ -480,7 +476,14 @@ final class CallKitController: NSObject {
             provider.reportCall(with: uuid, endedAt: Date(), reason: .failed)
         }
         return VoIPPushDelivery.receive(payload: payload,
-            parse: { try IncomingVoIPCall(userInfo: $0) },
+            parse: { payload in
+                guard CloudSignalingPreference.isEnabled(), !RelayEgressGate.shared.isBlocked else { throw VoiceError.locked }
+                let value = try PrivateCloud.notification(payload, ringing: true, keys: bindings)
+                let call = try IncomingVoIPCall(userInfo: value)
+                guard call.authenticatedMediaURL != nil, let id = payload["id"] as? String,
+                      (reserve?(id) ?? PrivateCloud.claimRing(id)) else { throw VoiceError.invalid }
+                return call
+            },
             report: { call, done in
                 self.reportRequiredVoIPPush(call, systemReport: report, systemEnd: systemEnd) { error in
                     PushDiagnostics.record("PushKit 系统来电上报完成", error: error)
@@ -687,7 +690,6 @@ final class CallKitController: NSObject {
         }
         if currentUUID == nil,
            !incomingDeduplicator.shouldAccept(callID: call.id, uuid: nil) {
-            debugLog("忽略已结束通话的晚到模块状态")
             return
         }
         if currentUUID == nil { currentUUID = UUID() }
@@ -715,7 +717,6 @@ final class CallKitController: NSObject {
         }
         guard !incomingReportRequested, !systemCallReported else { return }
         incomingReportRequested = true
-        debugLog("请求系统来电界面；来源=\(source)")
         PushDiagnostics.record("CallKit 请求系统来电", fields: ["call_uuid": uuid.uuidString, "source": source])
         let report: RequiredSystemReporter = incomingSystemReporter ?? incomingCallReporter ?? { [provider] uuid, update, done in
             provider.reportNewIncomingCall(with: uuid, update: update, completion: done)
@@ -732,7 +733,6 @@ final class CallKitController: NSObject {
                     if let reason = CallKitIncomingReportPolicy.filterReason(for: error) {
                         PushDiagnostics.record("CallKit 来电已被系统静默过滤", fields: [
                             "reason": reason, "call_uuid": uuid.uuidString])
-                        self.debugLog("系统已过滤来电；原因=\(reason)")
                         // Keep incomingReportRequested=true and failed=false:
                         // fallback notifications/tones must remain suppressed.
                         // Only a real terminal event retires this call/history.
@@ -741,11 +741,6 @@ final class CallKitController: NSObject {
                     }
                     PushDiagnostics.record("CallKit 系统来电上报失败", error: error,
                                            fields: ["call_uuid": uuid.uuidString])
-                    let diagnosticError = error as NSError
-                    self.debugLog(
-                        "系统来电上报失败；domain=\(diagnosticError.domain) code=\(diagnosticError.code) "
-                            + "message=\(diagnosticError.localizedDescription)"
-                    )
                     if self.disableCallKitIfUnentitled(error) {
                         self.finishIncomingReport(error)
                         self.resetCurrentCall()
@@ -757,7 +752,6 @@ final class CallKitController: NSObject {
                     self.finishIncomingReport(error)
                 } else {
                     PushDiagnostics.record("CallKit 系统来电上报成功", fields: ["call_uuid": uuid.uuidString])
-                    self.debugLog("系统来电上报成功")
                     self.systemCallReported = true
                     self.publishIncomingCallerNameIfNeeded()
                     self.finishIncomingReport(nil)
@@ -896,16 +890,9 @@ final class CallKitController: NSObject {
         }
         entitlementAvailable = false
         audioSessionIsActive = false
-        debugLog("CallKit 被系统判定为无权限，已降级到 App 内通话")
         return true
     }
 
-    /// 真机联调只记录状态与系统错误码，避免把电话号码写入设备日志。
-    private func debugLog(_ message: String) {
-#if DEBUG
-        print("[AirSIM CallKit] \(message)")
-#endif
-    }
 
     private func resetCurrentCall(endPhoneAnswer: Bool = true) {
         callerNameTask?.cancel()
@@ -974,7 +961,6 @@ final class CallKitController: NSObject {
             do {
                 try handler.callKitPrepareAudioSession()
             } catch {
-                debugLog("接听前音频预配置失败，继续系统接听：\(error.localizedDescription)")
             }
             acceptedAnswerUUID = action.callUUID
             action.fulfill()

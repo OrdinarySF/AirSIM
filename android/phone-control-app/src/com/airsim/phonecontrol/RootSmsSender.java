@@ -46,7 +46,6 @@ final class RootSmsSender {
         File payloadFile = null;
         try {
             callbackToken = RootSMSCallbackProvider.register(callbacks);
-            payloadFile = new File(context.getCacheDir(), "root-sms-" + UUID.randomUUID() + ".json");
             JSONObject payload = new JSONObject()
                     .put("package_name", context.getPackageName())
                     .put("user_id", context.getApplicationInfo().uid / 100_000)
@@ -54,18 +53,31 @@ final class RootSmsSender {
                     .put("destination", destination)
                     .put("body", body)
                     .put("subscription_id", subscriptionId);
-            try (FileOutputStream output = new FileOutputStream(payloadFile)) {
-                output.write(payload.toString().getBytes(StandardCharsets.UTF_8));
+            byte[] data = payload.toString().getBytes(StandardCharsets.UTF_8);
+            if (data.length > 64 * 1024) return "error:prepare:oversize";
+            if (!HostProfile.PERSONAL) {
+                payloadFile = new File(context.getCacheDir(), "root-sms-" + UUID.randomUUID() + ".json");
+                try (FileOutputStream output = new FileOutputStream(payloadFile)) { output.write(data); }
             }
             String apk = context.getApplicationInfo().sourceDir;
             String escapedApk = apk.replace("'", "'\\''");
-            String escapedPayload = payloadFile.getAbsolutePath().replace("'", "'\\''");
+            String escapedPayload = payloadFile == null ? "" : payloadFile.getAbsolutePath().replace("'", "'\\''");
             String command = "CLASSPATH='" + escapedApk
                     + "' /system/bin/app_process /system/bin com.airsim.phonecontrol.RootSmsMain '"
                     + escapedPayload + "'";
             process = new ProcessBuilder(su, "-c", command)
                     .redirectErrorStream(true)
                     .start();
+            if (HostProfile.PERSONAL) {
+                // RootSmsMain accepts stdin. Keep content and the one-shot callback ticket
+                // off disk and argv. A pipe failure after launch is an uncertain result.
+                var pipe = process.getOutputStream();
+                java.util.concurrent.CompletableFuture.runAsync(() -> {
+                    try (pipe) { pipe.write(data); }
+                    catch (java.io.IOException error) { throw new java.io.UncheckedIOException(error); }
+                    finally { java.util.Arrays.fill(data, (byte)0); }
+                }).get(5, TimeUnit.SECONDS);
+            }
             if (!process.waitFor(20, TimeUnit.SECONDS)) {
                 process.destroyForcibly();
                 return "error:timeout";

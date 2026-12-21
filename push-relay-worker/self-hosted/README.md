@@ -1,5 +1,7 @@
 # AirSIM ECS 独立 Relay
 
+> 私人非商业、单设备、已有 Caddy 的 Docker Compose 部署及临时 HTTPS/WSS 联调见 [个人 Relay](private/README.md)。下文为上游 ECS 方案，其部署状态、凭据和回退目标不适用于个人实例。
+
 这是现有 Cloudflare Relay 的第二种部署方式。`../src/` 原有业务代码保持不变；独立入口提供 Workers KV 所需接口、磁盘持久化、APNs HTTP/2 出口和每日清理。它不会把 API 或音频转发回 Cloudflare。
 
 ## 能力与边界

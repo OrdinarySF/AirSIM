@@ -224,7 +224,9 @@ assert_contains "$ROOT/src/com/airsim/phonecontrol/FeedbackUploader.java" \
   "$ROOT"/src/com/airsim/phonecontrol/CrashReportSharePayload.java \
   "$ROOT"/src/com/airsim/phonecontrol/AgentCommand.java \
   "$ROOT"/src/com/airsim/phonecontrol/CallerNumber.java \
+  "$ROOT"/test/pcm/com/airsim/phonecontrol/HostProfile.java \
   "$ROOT"/src/com/airsim/phonecontrol/CallRepository.java \
+  "$ROOT"/src/com/airsim/phonecontrol/HostPreferences.java \
   "$ROOT"/src/com/airsim/phonecontrol/DefaultCallAccount.java \
   "$ROOT"/src/com/airsim/phonecontrol/CloudCallTarget.java \
   "$ROOT"/src/com/airsim/phonecontrol/AgentCommandDispatcher.java \
@@ -238,6 +240,7 @@ assert_contains "$ROOT/src/com/airsim/phonecontrol/FeedbackUploader.java" \
 	"$ROOT"/src/com/airsim/phonecontrol/RecoveryLaunchPolicy.java \
   "$ROOT"/src/com/airsim/phonecontrol/CallEventDeduplicator.java \
   "$ROOT"/src/com/airsim/phonecontrol/PairingCrypto.java \
+  "$ROOT"/src/com/airsim/phonecontrol/VoiceCrypto.java \
   "$ROOT"/src/com/airsim/phonecontrol/PairingSession.java \
 	"$ROOT"/src/com/airsim/phonecontrol/AVFNetworkPolicy.java \
   "$ROOT"/src/com/airsim/phonecontrol/VoWLANAuth.java \
@@ -397,6 +400,12 @@ sh "$ROOT/test-sms-confirmation.sh"
 PCM_OUT="$OUT/direct-pcm"
 mkdir -p "$PCM_OUT"
 "$JAVAC" --release 17 -cp "$OUT:$ANDROID_JAR" -d "$PCM_OUT" \
+  "$ROOT"/test/pcm/com/airsim/phonecontrol/HostProfile.java \
+  "$ROOT"/../phone-audio-bridge/src/com/airsim/bridge/ProtectedSocket.java \
+  "$ROOT"/../phone-audio-bridge/src/com/airsim/bridge/SealedRecords.java \
+  "$ROOT"/src/com/airsim/phonecontrol/LocalPCMSocket.java \
+  "$ROOT"/src/com/airsim/phonecontrol/LanGateway.java \
+  "$ROOT"/src/com/airsim/phonecontrol/LanSession.java \
   "$ROOT"/test/pcm/com/airsim/phonecontrol/VoWLANPairingStore.java \
   "$ROOT"/test/pcm/com/airsim/phonecontrol/RemoteAudioSessionRegistry.java \
   "$ROOT"/src/com/airsim/phonecontrol/AndroidEarlyMedia.java \

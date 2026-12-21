@@ -113,6 +113,7 @@ public final class MainScreenPresentation {
     public static String activitySummary(String line) {
         if (line == null || line.isBlank()) return "无事件内容";
         String value = line.toLowerCase(java.util.Locale.ROOT);
+        if (value.contains("standalone_voice_authentication_failed")) return "云端音频验证失败，请重新配对并核对指纹";
         if (value.contains("pairing_completed")) return "本机已保存 VoWLAN 配对";
         if (value.contains("pairing_started")) return "等待 iPhone 配对";
         if (value.contains("watchdog_created")) return "Agent 守护服务已启动";

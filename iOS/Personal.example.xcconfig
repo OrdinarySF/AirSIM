@@ -1,0 +1,7 @@
+// Copy to Personal.local.xcconfig (ignored), then pass -xcconfig to xcodebuild.
+// DEVELOPMENT_TEAM = YOUR_TEAM
+AIRSIM_BASE_BUNDLE = org.example.airsim.personal
+// AIRSIM_PUSH_RELAY_URL = https:/$()/127.0.0.1:18443
+// Only when both default-handler entitlements are provisioned:
+// AIRSIM_PUSH_ENTITLEMENTS = AirSIM/AirSIM.entitlements
+// AIRSIM_MESSAGING_SCHEME = im

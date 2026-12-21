@@ -192,3 +192,5 @@ npx wrangler deploy --dry-run --config wrangler.toml
 
 “构建通过”只说明本地编译或测试成功；“部署完成”必须有目标环境的部署结果；“真机可用”必须有实际三星 Android、iPhone/Apple Watch、AVF 和网络链路证据。不能把未执行的步骤写成已完成。
 未发布 Relay 定向命令实现见 docs/relay-agent-routing.md：保持设备鉴权，目标不可变，WSS/HTTP 共享冷却；无额外 iOS 状态轮询。本轮未部署、安装、提交或发布，不能机械修改发布版本基线。
+
+自用分支的加密云端发信限私有 Relay、Duo 219 与 Android Personal 160。升级、回退和验证见 docs/personal-encrypted-sms.md。AVF 和公开版本保持原协议。

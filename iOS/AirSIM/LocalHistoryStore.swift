@@ -61,8 +61,7 @@ final class LocalHistoryStore {
                 attributes: nil
             )
         } catch {
-            // 本地缓存不能阻塞通话和短信；后续写入失败时仍会继续记录日志。
-            Self.log("创建本地历史目录失败：\(error.localizedDescription)")
+            // 本地缓存不能阻塞通话和短信；后续写入会独立返回失败。
         }
     }
 
@@ -72,7 +71,6 @@ final class LocalHistoryStore {
 
     func callHistorySnapshot() -> [CallRecord]? {
         Self.messageLock.lock(); defer { Self.messageLock.unlock() }
-        if !fileManager.fileExists(atPath: callHistoryURL.path) { return [] }
         return load(CallRecord.self, from: callHistoryURL)
     }
 
@@ -139,6 +137,7 @@ final class LocalHistoryStore {
     @discardableResult
     func saveCallHistory(_ records: [CallRecord]) -> Bool {
         Self.messageLock.lock(); defer { Self.messageLock.unlock() }
+        guard callHistorySnapshot() != nil else { return false }
         _ = readAttentionState() // Migrate old history before inserting new records.
         return save(records, to: callHistoryURL)
     }
@@ -290,19 +289,20 @@ final class LocalHistoryStore {
     /// push/local deliveries are saved. Never turn a corrupt file into empty state.
     private func readAttentionState() -> AttentionState? {
         do {
-            return try JSONDecoder().decode(AttentionState.self, from: Data(contentsOf: attentionURL))
+            return try JSONDecoder().decode(AttentionState.self, from: PersonalFile(attentionURL).read())
         } catch CocoaError.fileReadNoSuchFile {
             guard let existingMessages = readMessageState()?.messages else { return nil }
             var state = AttentionState()
             state.read(existingMessages)
-            state.seenCalls = Set(loadCallHistory().filter { $0.missed && $0.endedAt != nil }.map(Self.attentionCallKey))
+            guard let calls = callHistorySnapshot() else { return nil }
+            state.seenCalls = Set(calls.filter { $0.missed && $0.endedAt != nil }.map(Self.attentionCallKey))
             return writeAttentionState(state) ? state : nil
         } catch { return nil }
     }
 
     private func writeAttentionState(_ state: AttentionState) -> Bool {
         do {
-            try JSONEncoder().encode(state).write(to: attentionURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            try PersonalFile(attentionURL).write(JSONEncoder().encode(state))
             return true
         } catch { return false }
     }
@@ -368,14 +368,13 @@ final class LocalHistoryStore {
 
     private func readMessageState() -> MessageState? {
         do {
-            let data = try Data(contentsOf: messagesURL)
+            let data = try PersonalFile(messagesURL).read()
             let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
             if let state = try? decoder.decode(MessageState.self, from: data) { return state }
             return MessageState(messages: try decoder.decode([SMSMessage].self, from: data), deletedKeys: [])
         } catch CocoaError.fileReadNoSuchFile {
             return MessageState(messages: [], deletedKeys: [])
         } catch {
-            Self.log("读取短信历史失败；保留文件且不覆盖删除标记")
             return nil
         }
     }
@@ -383,24 +382,22 @@ final class LocalHistoryStore {
     private func writeMessageState(_ state: MessageState) -> Bool {
         do {
             let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601
-            try encoder.encode(state).write(to: messagesURL, options: [.atomic])
+            try PersonalFile(messagesURL).write(encoder.encode(state))
             return true
         } catch {
-            Self.log("写入短信历史失败")
             return false
         }
     }
 
     private func load<Element: Decodable>(_ type: Element.Type, from url: URL) -> [Element]? {
         do {
-            let data = try Data(contentsOf: url)
+            let data = try PersonalFile(url).read()
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
             return try decoder.decode([Element].self, from: data)
         } catch CocoaError.fileReadNoSuchFile {
-            return nil
+            return []
         } catch {
-            Self.log("读取本地历史失败（\(url.lastPathComponent)）：\(error.localizedDescription)")
             return nil
         }
     }
@@ -411,17 +408,11 @@ final class LocalHistoryStore {
             encoder.dateEncodingStrategy = .iso8601
             let data = try encoder.encode(records)
             // 原子写入先生成临时文件再替换目标，避免断电留下半个 JSON 文件。
-            try data.write(to: url, options: [.atomic])
+            try PersonalFile(url).write(data)
             return true
         } catch {
-            Self.log("写入本地历史失败（\(url.lastPathComponent)）：\(error.localizedDescription)")
             return false
         }
     }
 
-    private static func log(_ message: String) {
-#if DEBUG
-        print("[AirSIM LocalHistory] \(message)")
-#endif
-    }
 }

@@ -27,6 +27,14 @@ public final class HandsfreePermit {
         return mac.doFinal(ByteBuffer.allocate(20).putInt(port).putLong(id).putLong(time).array());
     }
 
+    public byte[] audioKey(int port) throws GeneralSecurityException {
+        if (port <= 0 || port > 65535) throw new IllegalArgumentException();
+        Mac mac = Mac.getInstance("HmacSHA256");
+        mac.init(key);
+        mac.update("AirSIM/bridge/audio/1/".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        return mac.doFinal(ByteBuffer.allocate(4).putInt(port).array());
+    }
+
     public synchronized byte[] issue(int port, long now) throws GeneralSecurityException {
         if (port <= 0 || port > 65535) throw new IllegalArgumentException();
         long id = ++serial;

@@ -9,6 +9,12 @@ final class CloudSMSEvent {
     /** With keys, a failure to seal throws: an SMS of a keyed registration is never uploaded in plaintext. */
     static JSONObject body(JSONObject identity, JSONObject source, String timestamp, E2ESMSCrypto.Keys keys)
             throws Exception {
+        return body(identity, source, timestamp, keys, false);
+    }
+
+    static JSONObject body(JSONObject identity, JSONObject source, String timestamp,
+                           E2ESMSCrypto.Keys keys, boolean personal) throws Exception {
+        if (personal && keys == null) throw new java.security.GeneralSecurityException();
         String deliveryID = source.optString("delivery_id");
         JSONObject body = identity.put("event", "incoming_sms").put("delivery_id", deliveryID);
         if (keys == null) {
@@ -18,6 +24,15 @@ final class CloudSMSEvent {
         // The receiving SIM goes inside the envelope too: the Relay learns nothing about the SMS.
         String plaintext = E2ESMSCrypto.plaintext(source.optString("sender"), source.optString("content"), timestamp,
                 source.optString("sim_slot"));
+        if (personal) {
+            // JSON whitespace padding, preserving the exact body including trailing spaces.
+            int size = plaintext.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+            int padding = Math.min(E2ESMSCrypto.PLAINTEXT_LIMIT-size, (512-size%512)%512);
+            if (padding < 0) throw new java.security.GeneralSecurityException();
+            char[] spaces = new char[padding];
+            java.util.Arrays.fill(spaces, ' ');
+            plaintext += new String(spaces);
+        }
         E2ESMSCrypto.Envelope envelope = keys.seal(plaintext, identity.getString("device_id"),
                 identity.getString("agent_id"), deliveryID);
         return body.put("timestamp", timestamp).put("e2e", new JSONObject().put("v", 1)

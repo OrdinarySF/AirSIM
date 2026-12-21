@@ -527,6 +527,11 @@ final class VoBLEMultiDeviceTests: XCTestCase {
     }
 
     func testUnboundBluetoothPeersExposeDialDeviceSelectionAndBindOnlyChosenPhone() {
+        // Only the peers supplied below should appear on this test device.
+        let key = "airsim.paired-android-devices.v1"
+        let previousRoster = UserDefaults.standard.data(forKey: key)
+        UserDefaults.standard.removeObject(forKey: key)
+        defer { UserDefaults.standard.set(previousRoster, forKey: key) }
         let previous = ConnectionModePreference.selected(), binding = AndroidAgentBindingPreference.selected()
         ConnectionModePreference.set(.bluetooth); AndroidAgentBindingPreference.set(nil)
         defer { ConnectionModePreference.set(previous); AndroidAgentBindingPreference.set(binding) }

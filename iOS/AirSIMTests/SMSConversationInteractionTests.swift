@@ -52,8 +52,13 @@ final class SMSConversationInteractionTests: XCTestCase {
         XCTAssertFalse(text.isEditable)
         XCTAssertEqual(text.selectedRange.length, (records[0].content as NSString).length)
 
+        #if targetEnvironment(simulator)
+        // Do not read another process's clipboard on the isolated simulator.
+        defer { UIPasteboard.general.items = [] }
+        #else
         let previousPasteboard = UIPasteboard.general.items
         defer { UIPasteboard.general.items = previousPasteboard }
+        #endif
         let range = (records[0].content as NSString).range(of: "合成短信 😀")
         text.selectedRange = range
         text.copy(nil)
